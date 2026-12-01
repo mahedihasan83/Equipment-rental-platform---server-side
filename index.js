@@ -413,6 +413,29 @@ const verifyToken = asyncHandler(async (req, res, next) => {
   next();
 });
 
+/**
+ * Optional authentication: attaches req.user when a valid token is present but
+ * never rejects the request. Used for pages that are public but render extra
+ * information for signed-in owners/admins.
+ */
+const optionalAuth = asyncHandler(async (req, res, next) => {
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+  if (!token) return next();
+
+  try {
+    const decoded = jwt.verify(token, JWT_SECRET);
+    const user = await users.findOne({ _id: toObjectId(decoded.id) });
+    if (user && user.status !== 'blocked') {
+      req.user = sanitizeUser(user);
+      req.dbUser = user;
+    }
+  } catch (error) {
+    // Ignore invalid tokens on optional routes.
+  }
+  return next();
+});
+
 const requireRole = (...allowedRoles) => (req, res, next) => {
   if (!req.user) return next(new ApiError(401, 'Authentication is required.'));
   const role = normalizeRole(req.user.role);
@@ -827,7 +850,230 @@ app.delete(
 );
 
 /* ==========================================================================
- * 8. Health / root routes
+ * 8. Equipment browsing (public)
+ * ========================================================================== */
+
+const EQUIPMENT_SORT_OPTIONS = {
+  price_asc: { rentalPrice: 1 },
+  price_desc: { rentalPrice: -1 },
+  newest: { createdAt: -1 },
+  oldest: { createdAt: 1 },
+  name_asc: { name: 1 },
+  name_desc: { name: -1 },
+};
+
+const resolveEquipmentSort = (sort) => {
+  const key = String(sort || 'newest')
+    .trim()
+    .toLowerCase()
+    .replace(/-/g, '_');
+  return EQUIPMENT_SORT_OPTIONS[key] || EQUIPMENT_SORT_OPTIONS.newest;
+};
+
+const presentEquipment = (document) => {
+  if (!document) return null;
+  return {
+    ...sanitizeDocument(document),
+    isAvailable: Number(document.availableQuantity) > 0,
+    owner: {
+      name: document.ownerName,
+      email: document.ownerEmail,
+      photoURL: document.ownerPhoto || '',
+    },
+  };
+};
+
+/**
+ * Challenge 1: every filter below is applied by MongoDB, not by the browser.
+ * Supports search (name, location, category, brand, description), category,
+ * rental type, price range, availability, owner and sorting.
+ */
+function buildEquipmentFilter(query) {
+  const filter = { status: 'approved' };
+  const search = String(query.search || query.q || '').trim();
+
+  if (search) {
+    const regex = buildSafeRegex(search);
+    filter.$or = [
+      { name: regex },
+      { location: regex },
+      { category: regex },
+      { brand: regex },
+      { description: regex },
+    ];
+  }
+
+  if (query.category && query.category !== 'all') {
+    filter.category = String(query.category).trim();
+  }
+
+  if (query.rentalType && query.rentalType !== 'all') {
+    const rentalType = String(query.rentalType).trim().toLowerCase();
+    if (!RENTAL_TYPES.includes(rentalType)) {
+      throw new ApiError(400, `Rental type must be one of: ${RENTAL_TYPES.join(', ')}.`);
+    }
+    filter.rentalType = rentalType;
+  }
+
+  const minPrice = Number(query.minPrice);
+  const maxPrice = Number(query.maxPrice);
+  if (Number.isFinite(minPrice) || Number.isFinite(maxPrice)) {
+    filter.rentalPrice = {};
+    if (Number.isFinite(minPrice)) filter.rentalPrice.$gte = minPrice;
+    if (Number.isFinite(maxPrice)) filter.rentalPrice.$lte = maxPrice;
+  }
+
+  const available = String(query.available ?? query.availability ?? '').toLowerCase();
+  if (available === 'true' || available === 'available' || available === 'in_stock') {
+    filter.availableQuantity = { $gt: 0 };
+  } else if (available === 'false' || available === 'unavailable' || available === 'out_of_stock') {
+    filter.availableQuantity = { $lte: 0 };
+  }
+
+  if (query.owner) filter.ownerEmail = String(query.owner).trim().toLowerCase();
+  if (query.excludeId) {
+    const excluded = toObjectId(query.excludeId);
+    if (excluded) filter._id = { $ne: excluded };
+  }
+
+  return filter;
+}
+
+/**
+ * GET /api/equipment
+ * Public catalogue with search, filters, sorting and pagination.
+ */
+app.get(
+  '/api/equipment',
+  asyncHandler(async (req, res) => {
+    const { page, limit, skip } = parsePagination(req.query, 9);
+    const filter = buildEquipmentFilter(req.query);
+
+    const [items, total, priceRows] = await Promise.all([
+      equipment.find(filter).sort(resolveEquipmentSort(req.query.sort)).skip(skip).limit(limit).toArray(),
+      equipment.countDocuments(filter),
+      equipment
+        .aggregate([
+          { $match: { status: 'approved' } },
+          {
+            $group: {
+              _id: null,
+              min: { $min: '$rentalPrice' },
+              max: { $max: '$rentalPrice' },
+            },
+          },
+        ])
+        .toArray(),
+    ]);
+
+    res.json({
+      success: true,
+      message: 'Equipment loaded',
+      data: items.map(presentEquipment),
+      pagination: paginationMeta(page, limit, total),
+      filters: {
+        categories: EQUIPMENT_CATEGORIES,
+        rentalTypes: RENTAL_TYPES,
+        priceRange: {
+          min: priceRows[0]?.min ?? 0,
+          max: priceRows[0]?.max ?? 0,
+        },
+      },
+    });
+  }),
+);
+
+/**
+ * GET /api/equipment/featured - six approved items for the home page.
+ */
+app.get(
+  '/api/equipment/featured',
+  asyncHandler(async (req, res) => {
+    const requested = Number.parseInt(req.query.limit, 10) || 6;
+    const limit = Math.min(Math.max(requested, 1), 12);
+
+    const items = await equipment
+      .find({ status: 'approved' })
+      .sort({ createdAt: -1 })
+      .limit(limit)
+      .toArray();
+
+    sendSuccess(res, items.map(presentEquipment), 'Featured equipment loaded');
+  }),
+);
+
+/**
+ * GET /api/equipment/categories - category cards with live counts from MongoDB.
+ */
+app.get(
+  ['/api/equipment/categories', '/api/categories'],
+  asyncHandler(async (req, res) => {
+    const rows = await equipment
+      .aggregate([
+        { $match: { status: 'approved' } },
+        {
+          $group: {
+            _id: '$category',
+            count: { $sum: 1 },
+            image: { $first: '$image' },
+          },
+        },
+      ])
+      .toArray();
+
+    const byCategory = new Map(rows.map((row) => [row._id, row]));
+    const data = EQUIPMENT_CATEGORIES.map((name) => ({
+      name,
+      count: byCategory.get(name)?.count || 0,
+      image: byCategory.get(name)?.image || null,
+    }));
+
+    sendSuccess(res, data, 'Categories loaded');
+  }),
+);
+
+/**
+ * GET /api/equipment/:id - equipment details with related items.
+ * Pending/rejected items are only visible to their owner or an admin.
+ */
+app.get(
+  '/api/equipment/:id',
+  optionalAuth,
+  asyncHandler(async (req, res) => {
+    const equipmentId = toObjectId(req.params.id);
+    if (!equipmentId) throw new ApiError(400, 'Invalid equipment id.');
+
+    const item = await equipment.findOne({ _id: equipmentId });
+    if (!item) throw new ApiError(404, 'Equipment not found.');
+
+    const isPrivilegedViewer =
+      req.user &&
+      (normalizeRole(req.user.role) === 'admin' ||
+        (normalizeRole(req.user.role) === 'owner' && req.user.email === item.ownerEmail));
+
+    if (item.status !== 'approved' && !isPrivilegedViewer) {
+      throw new ApiError(404, 'Equipment not found.');
+    }
+
+    const related = await equipment
+      .find({ status: 'approved', category: item.category, _id: { $ne: item._id } })
+      .sort({ createdAt: -1 })
+      .limit(4)
+      .toArray();
+
+    sendSuccess(
+      res,
+      {
+        ...presentEquipment(item),
+        related: related.map(presentEquipment),
+      },
+      'Equipment details loaded',
+    );
+  }),
+);
+
+/* ==========================================================================
+ * 9. Health / root routes
  * ========================================================================== */
 
 app.get('/', (req, res) => {
@@ -854,7 +1100,7 @@ app.get(
 );
 
 /* ==========================================================================
- * 9. 404 + global error handling
+ * 10. 404 + global error handling
  * ========================================================================== */
 
 app.use((req, res) => {
@@ -878,7 +1124,7 @@ app.use((error, req, res, next) => {
 });
 
 /* ==========================================================================
- * 10. Bootstrap
+ * 11. Bootstrap
  * ========================================================================== */
 
 async function startServer() {
