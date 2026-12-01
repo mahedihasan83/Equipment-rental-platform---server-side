@@ -1405,7 +1405,116 @@ app.get(
 );
 
 /* ==========================================================================
- * 10. Health / root routes
+ * 10. Favorites (customer)
+ * ========================================================================== */
+
+/**
+ * GET /api/favorites - customer's saved equipment with full equipment details.
+ */
+app.get(
+  '/api/favorites',
+  verifyToken,
+  verifyCustomer,
+  asyncHandler(async (req, res) => {
+    const rows = await favorites.find({ customerEmail: req.user.email }).sort({ createdAt: -1 }).toArray();
+    const equipmentIds = rows.map((row) => toObjectId(row.equipmentId)).filter(Boolean);
+    const items = equipmentIds.length
+      ? await equipment.find({ _id: { $in: equipmentIds } }).toArray()
+      : [];
+    const byId = new Map(items.map((item) => [item._id.toString(), item]));
+
+    const data = rows
+      .filter((row) => byId.has(row.equipmentId))
+      .map((row) => ({
+        ...sanitizeDocument(row),
+        equipment: presentEquipment(byId.get(row.equipmentId)),
+      }));
+
+    sendSuccess(res, data, 'Favorites loaded');
+  }),
+);
+
+/**
+ * POST /api/favorites - add an approved equipment item to favorites.
+ */
+app.post(
+  '/api/favorites',
+  verifyToken,
+  verifyCustomer,
+  asyncHandler(async (req, res) => {
+    const equipmentId = toObjectId(req.body?.equipmentId);
+    if (!equipmentId) throw new ApiError(400, 'A valid equipment id is required.');
+
+    const item = await equipment.findOne({ _id: equipmentId });
+    if (!item) throw new ApiError(404, 'Equipment not found.');
+
+    const existing = await favorites.findOne({
+      customerEmail: req.user.email,
+      equipmentId: equipmentId.toString(),
+    });
+    if (existing) {
+      return sendSuccess(res, sanitizeDocument(existing), 'Equipment is already in your favorites');
+    }
+
+    const document = {
+      customerEmail: req.user.email,
+      equipmentId: equipmentId.toString(),
+      createdAt: new Date(),
+    };
+    const result = await favorites.insertOne(document);
+
+    return sendSuccess(
+      res,
+      sanitizeDocument({ ...document, _id: result.insertedId }),
+      'Added to favorites',
+      201,
+    );
+  }),
+);
+
+/**
+ * DELETE /api/favorites/:equipmentId - remove an item from favorites.
+ */
+app.delete(
+  '/api/favorites/:equipmentId',
+  verifyToken,
+  verifyCustomer,
+  asyncHandler(async (req, res) => {
+    const equipmentId = toObjectId(req.params.equipmentId);
+    if (!equipmentId) throw new ApiError(400, 'Invalid equipment id.');
+
+    const result = await favorites.deleteOne({
+      customerEmail: req.user.email,
+      equipmentId: equipmentId.toString(),
+    });
+    if (!result.deletedCount) throw new ApiError(404, 'This equipment is not in your favorites.');
+
+    sendSuccess(res, { equipmentId: equipmentId.toString() }, 'Removed from favorites');
+  }),
+);
+
+/**
+ * GET /api/favorites/check/:equipmentId - quick lookup for the details page.
+ */
+app.get(
+  '/api/favorites/check/:equipmentId',
+  verifyToken,
+  verifyCustomer,
+  asyncHandler(async (req, res) => {
+    const equipmentId = toObjectId(req.params.equipmentId);
+    if (!equipmentId) throw new ApiError(400, 'Invalid equipment id.');
+
+    const favorite = await favorites.findOne({
+      customerEmail: req.user.email,
+      equipmentId: equipmentId.toString(),
+    });
+
+    sendSuccess(res, { isFavorite: Boolean(favorite) }, 'Favorite status');
+  }),
+);
+
+/* ==========================================================================
+ * 11. Health / root routes
  * ========================================================================== */
 
 app.get('/', (req, res) => {
@@ -1432,7 +1541,7 @@ app.get(
 );
 
 /* ==========================================================================
- * 11. 404 + global error handling
+ * 12. 404 + global error handling
  * ========================================================================== */
 
 app.use((req, res) => {
@@ -1456,7 +1565,7 @@ app.use((error, req, res, next) => {
 });
 
 /* ==========================================================================
- * 12. Bootstrap
+ * 13. Bootstrap
  * ========================================================================== */
 
 async function startServer() {
