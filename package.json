@@ -1,0 +1,38 @@
+{
+  "name": "equipment-rental-platform-server",
+  "version": "1.0.0",
+  "description": "REST API for the Equipment Rental Platform - Express, MongoDB, JWT, Stripe",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "node --watch index.js",
+    "seed": "node index.js --seed",
+    "test": "node --test"
+  },
+  "keywords": [
+    "equipment-rental",
+    "express",
+    "mongodb",
+    "jwt",
+    "stripe"
+  ],
+  "author": "Equipment Rental Platform",
+  "license": "ISC",
+  "engines": {
+    "node": ">=20"
+  },
+  "type": "module",
+  "dependencies": {
+    "bcryptjs": "^3.0.3",
+    "cors": "^2.8.6",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.7.5",
+    "helmet": "^8.3.0",
+    "jsonwebtoken": "^9.0.3",
+    "mongodb": "^7.9.1",
+    "node-cron": "^4.6.0",
+    "nodemailer": "^10.6.2",
+    "stripe": "^23.2.0"
+  }
+}
