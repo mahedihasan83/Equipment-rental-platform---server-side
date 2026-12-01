@@ -620,7 +620,214 @@ app.get(
 );
 
 /* ==========================================================================
- * 7. Health / root routes
+ * 7. Profile & user management
+ * ========================================================================== */
+
+/**
+ * GET /api/users/profile - every authenticated role can read their own profile.
+ */
+app.get(
+  '/api/users/profile',
+  verifyToken,
+  asyncHandler(async (req, res) => {
+    const [favoriteCount, bookingCount] = await Promise.all([
+      favorites.countDocuments({ customerEmail: req.user.email }),
+      bookings.countDocuments({
+        $or: [{ customerEmail: req.user.email }, { ownerEmail: req.user.email }],
+      }),
+    ]);
+
+    sendSuccess(res, {
+      ...sanitizeUser(req.dbUser),
+      stats: { favorites: favoriteCount, bookings: bookingCount },
+    });
+  }),
+);
+
+/**
+ * PATCH /api/users/profile - update name, photo, phone, address and optionally password.
+ */
+app.patch(
+  '/api/users/profile',
+  verifyToken,
+  asyncHandler(async (req, res) => {
+    const { name, photoURL, phone, address, currentPassword, newPassword } = req.body || {};
+    const updates = { updatedAt: new Date() };
+
+    if (name !== undefined) {
+      if (String(name).trim().length < 2) throw new ApiError(400, 'Name must be at least 2 characters long.');
+      updates.name = String(name).trim();
+    }
+    if (photoURL !== undefined) {
+      if (photoURL && !/^https?:\/\//i.test(String(photoURL))) {
+        throw new ApiError(400, 'Profile image must be a valid http(s) URL.');
+      }
+      updates.photoURL = String(photoURL || '').trim();
+    }
+    if (phone !== undefined) updates.phone = String(phone || '').trim().slice(0, 30);
+    if (address !== undefined) updates.address = String(address || '').trim().slice(0, 250);
+
+    if (newPassword) {
+      if (!PASSWORD_REGEX.test(String(newPassword))) {
+        throw new ApiError(
+          400,
+          'New password must contain at least one uppercase letter, one lowercase letter and be at least 6 characters long.',
+        );
+      }
+      if (req.dbUser.password) {
+        if (!currentPassword) throw new ApiError(400, 'Current password is required to change your password.');
+        const matches = await bcrypt.compare(String(currentPassword), req.dbUser.password);
+        if (!matches) throw new ApiError(401, 'Current password is incorrect.');
+      }
+      updates.password = await bcrypt.hash(String(newPassword), 10);
+    }
+
+    await users.updateOne({ _id: req.dbUser._id }, { $set: updates });
+    const updated = await users.findOne({ _id: req.dbUser._id });
+
+    sendSuccess(
+      res,
+      { ...sanitizeUser(updated), token: signToken(updated) },
+      'Profile updated successfully',
+    );
+  }),
+);
+
+/**
+ * GET /api/users - admin only, supports search, role filter and pagination.
+ */
+app.get(
+  '/api/users',
+  verifyToken,
+  verifyAdmin,
+  asyncHandler(async (req, res) => {
+    const { search = '', role = '', status = '' } = req.query;
+    const { page, limit, skip } = parsePagination(req.query, 10);
+    const filter = {};
+
+    if (search.trim()) {
+      const regex = buildSafeRegex(search);
+      filter.$or = [{ name: regex }, { email: regex }, { phone: regex }];
+    }
+    if (role && USER_ROLES.includes(normalizeRole(role))) {
+      filter.role = normalizeRole(role);
+    }
+    if (status && ['active', 'blocked'].includes(status)) {
+      filter.status = status;
+    }
+
+    const [items, total, roleRows] = await Promise.all([
+      users
+        .find(filter, { projection: { password: 0 } })
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .toArray(),
+      users.countDocuments(filter),
+      users.aggregate([{ $group: { _id: '$role', count: { $sum: 1 } } }]).toArray(),
+    ]);
+
+    const roleCounts = roleRows.reduce((accumulator, row) => {
+      accumulator[normalizeRole(row._id)] = row.count;
+      return accumulator;
+    }, {});
+
+    res.json({
+      success: true,
+      message: 'Users loaded',
+      data: items.map(sanitizeUser),
+      pagination: paginationMeta(page, limit, total),
+      roleCounts,
+    });
+  }),
+);
+
+/**
+ * PATCH /api/users/:id/role - admin only. Role changes are effective immediately.
+ */
+app.patch(
+  '/api/users/:id/role',
+  verifyToken,
+  verifyAdmin,
+  asyncHandler(async (req, res) => {
+    const userId = toObjectId(req.params.id);
+    if (!userId) throw new ApiError(400, 'Invalid user id.');
+
+    const role = normalizeRole(req.body?.role);
+    if (!USER_ROLES.includes(role)) {
+      throw new ApiError(400, `Role must be one of: ${USER_ROLES.join(', ')}.`);
+    }
+    if (req.user._id === userId.toString() && role !== 'admin') {
+      throw new ApiError(400, 'You cannot change your own administrator role.');
+    }
+
+    const result = await users.findOneAndUpdate(
+      { _id: userId },
+      { $set: { role, updatedAt: new Date() } },
+      { returnDocument: 'after', projection: { password: 0 } },
+    );
+    if (!result) throw new ApiError(404, 'User not found.');
+
+    sendSuccess(res, sanitizeUser(result), `Role updated to ${role}.`);
+  }),
+);
+
+/**
+ * PATCH /api/users/:id/status - block or reactivate an account.
+ */
+app.patch(
+  '/api/users/:id/status',
+  verifyToken,
+  verifyAdmin,
+  asyncHandler(async (req, res) => {
+    const userId = toObjectId(req.params.id);
+    if (!userId) throw new ApiError(400, 'Invalid user id.');
+
+    const status = req.body?.status;
+    if (!['active', 'blocked'].includes(status)) {
+      throw new ApiError(400, 'Status must be either active or blocked.');
+    }
+    if (req.user._id === userId.toString()) {
+      throw new ApiError(400, 'You cannot change the status of your own account.');
+    }
+
+    const result = await users.findOneAndUpdate(
+      { _id: userId },
+      { $set: { status, updatedAt: new Date() } },
+      { returnDocument: 'after', projection: { password: 0 } },
+    );
+    if (!result) throw new ApiError(404, 'User not found.');
+
+    sendSuccess(res, sanitizeUser(result), `User ${status === 'blocked' ? 'blocked' : 'reactivated'}.`);
+  }),
+);
+
+/**
+ * DELETE /api/users/:id - admin only.
+ */
+app.delete(
+  '/api/users/:id',
+  verifyToken,
+  verifyAdmin,
+  asyncHandler(async (req, res) => {
+    const userId = toObjectId(req.params.id);
+    if (!userId) throw new ApiError(400, 'Invalid user id.');
+    if (req.user._id === userId.toString()) throw new ApiError(400, 'You cannot delete your own account.');
+
+    const user = await users.findOne({ _id: userId });
+    if (!user) throw new ApiError(404, 'User not found.');
+
+    await Promise.all([
+      users.deleteOne({ _id: userId }),
+      favorites.deleteMany({ customerEmail: user.email }),
+    ]);
+
+    sendSuccess(res, { deletedId: userId.toString() }, 'User deleted successfully');
+  }),
+);
+
+/* ==========================================================================
+ * 8. Health / root routes
  * ========================================================================== */
 
 app.get('/', (req, res) => {
@@ -647,7 +854,7 @@ app.get(
 );
 
 /* ==========================================================================
- * 8. 404 + global error handling
+ * 9. 404 + global error handling
  * ========================================================================== */
 
 app.use((req, res) => {
@@ -671,7 +878,7 @@ app.use((error, req, res, next) => {
 });
 
 /* ==========================================================================
- * 9. Bootstrap
+ * 10. Bootstrap
  * ========================================================================== */
 
 async function startServer() {
