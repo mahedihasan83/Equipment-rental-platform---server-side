@@ -1514,7 +1514,355 @@ app.get(
 );
 
 /* ==========================================================================
- * 11. Health / root routes
+ * 11. Bookings / rentals
+ * ========================================================================== */
+
+const presentBooking = (document) => {
+  if (!document) return null;
+  return {
+    ...sanitizeDocument(document),
+    isPaid: document.paymentStatus === 'paid',
+  };
+};
+
+async function getBookingStatusStats(filter = {}) {
+  const rows = await bookings
+    .aggregate([{ $match: filter }, { $group: { _id: '$bookingStatus', count: { $sum: 1 } } }])
+    .toArray();
+
+  const stats = { total: 0, pending: 0, confirmed: 0, completed: 0, cancelled: 0 };
+  rows.forEach((row) => {
+    stats[row._id] = row.count;
+    stats.total += row.count;
+  });
+  return stats;
+}
+
+async function notifyBookingCompleted(booking) {
+  const subject = `Rental completed - ${booking.equipmentName}`;
+  const html = `
+    <div style="font-family:Arial,sans-serif;line-height:1.6;color:#0f172a">
+      <h2 style="margin:0 0 12px">Rental completed</h2>
+      <p>Hi ${booking.customerName},</p>
+      <p>Your rental of <strong>${booking.equipmentName}</strong> has been marked as completed.</p>
+      <p><strong>Rental period:</strong> ${new Date(booking.startDate).toDateString()} &rarr; ${new Date(
+        booking.endDate,
+      ).toDateString()}<br/>
+      <strong>Quantity:</strong> ${booking.quantity}<br/>
+      <strong>Total paid:</strong> $${booking.totalAmount}</p>
+      <p>Thank you for using the Equipment Rental Platform.</p>
+    </div>`;
+
+  const ownerHtml = `
+    <div style="font-family:Arial,sans-serif;line-height:1.6;color:#0f172a">
+      <h2 style="margin:0 0 12px">Rental completed</h2>
+      <p>Hi ${booking.ownerName},</p>
+      <p>The rental of <strong>${booking.equipmentName}</strong> to ${booking.customerName} is complete.</p>
+      <p><strong>Earnings:</strong> $${booking.totalAmount}</p>
+      <p>Log in to your owner dashboard to see your updated analytics.</p>
+    </div>`;
+
+  await Promise.all([
+    sendEmail({ to: booking.customerEmail, subject, html }),
+    sendEmail({ to: booking.ownerEmail, subject, html: ownerHtml }),
+  ]);
+}
+
+/**
+ * POST /api/bookings - customer creates a rental request (payment pending).
+ * The server recalculates the amount and re-checks availability: client totals
+ * are never trusted.
+ */
+app.post(
+  '/api/bookings',
+  verifyToken,
+  verifyRenter,
+  asyncHandler(async (req, res) => {
+    const body = req.body || {};
+    const equipmentId = toObjectId(body.equipmentId);
+    if (!equipmentId) throw new ApiError(400, 'A valid equipment id is required.');
+
+    const quantity = Number(body.quantity);
+    if (!Number.isInteger(quantity) || quantity < 1) {
+      throw new ApiError(400, 'Required quantity must be a whole number of at least 1.');
+    }
+
+    const startDate = new Date(body.startDate);
+    const endDate = new Date(body.endDate);
+    if (Number.isNaN(startDate.getTime()) || Number.isNaN(endDate.getTime())) {
+      throw new ApiError(400, 'Valid rental start and end dates are required.');
+    }
+    if (startDate < startOfDay(new Date())) {
+      throw new ApiError(400, 'Rental start date cannot be in the past.');
+    }
+    if (endDate < startDate) {
+      throw new ApiError(400, 'Rental end date must be on or after the start date.');
+    }
+
+    const contactNumber = String(body.contactNumber || '').trim();
+    if (!/^[+\d][\d\s\-()]{5,29}$/.test(contactNumber)) {
+      throw new ApiError(400, 'Please provide a valid contact number.');
+    }
+    const deliveryAddress = String(body.deliveryAddress || '').trim();
+    if (deliveryAddress.length < 5) {
+      throw new ApiError(400, 'Delivery address must be at least 5 characters long.');
+    }
+    const notes = String(body.notes || '').trim().slice(0, 1000);
+
+    const item = await equipment.findOne({ _id: equipmentId });
+    if (!item) throw new ApiError(404, 'Equipment not found.');
+    if (item.status !== 'approved') throw new ApiError(409, 'This equipment is not available for booking yet.');
+    if (item.ownerEmail === req.user.email) {
+      throw new ApiError(400, 'You cannot book your own equipment.');
+    }
+
+    const reserved = await getReservedQuantity(equipmentId, startDate, endDate);
+    const availableNow = Number(item.availableQuantity) - reserved;
+    if (quantity > availableNow) {
+      throw new ApiError(
+        409,
+        `Only ${Math.max(availableNow, 0)} unit(s) of this equipment are available for the selected dates.`,
+        { available: Math.max(availableNow, 0) },
+      );
+    }
+
+    const { units, days, label } = calculateRentalUnits(startDate, endDate, item.rentalType);
+    const totalAmount = roundMoney(item.rentalPrice * units * quantity);
+    const now = new Date();
+
+    const document = {
+      equipmentId: equipmentId.toString(),
+      equipmentName: item.name,
+      equipmentImage: item.image,
+      equipmentCategory: item.category,
+      ownerEmail: item.ownerEmail,
+      ownerName: item.ownerName,
+      ownerPhoto: item.ownerPhoto || '',
+      customerEmail: req.user.email,
+      customerName: req.user.name,
+      customerPhoto: req.user.photoURL || '',
+      startDate,
+      endDate,
+      rentalType: item.rentalType,
+      unitPrice: item.rentalPrice,
+      quantity,
+      durationUnits: units,
+      rentalDays: days,
+      durationLabel: label,
+      contactNumber,
+      deliveryAddress,
+      notes,
+      totalAmount,
+      paymentStatus: 'pending',
+      bookingStatus: 'pending',
+      transactionId: null,
+      paidAt: null,
+      completedAt: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const result = await bookings.insertOne(document);
+    sendSuccess(
+      res,
+      presentBooking({ ...document, _id: result.insertedId }),
+      'Booking created. Continue to payment to confirm your rental.',
+      201,
+    );
+  }),
+);
+
+/**
+ * GET /api/bookings/my - customer's own rentals.
+ */
+app.get(
+  '/api/bookings/my',
+  verifyToken,
+  verifyRenter,
+  asyncHandler(async (req, res) => {
+    const { page, limit, skip } = parsePagination(req.query, 10);
+    const filter = { customerEmail: req.user.email };
+    const status = String(req.query.status || '').trim().toLowerCase();
+    const search = String(req.query.search || '').trim();
+
+    if (BOOKING_STATUSES.includes(status)) filter.bookingStatus = status;
+    if (search) filter.equipmentName = buildSafeRegex(search);
+
+    const [items, total, stats] = await Promise.all([
+      bookings.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).toArray(),
+      bookings.countDocuments(filter),
+      getBookingStatusStats({ customerEmail: req.user.email }),
+    ]);
+
+    res.json({
+      success: true,
+      message: 'Your rentals loaded',
+      data: items.map(presentBooking),
+      pagination: paginationMeta(page, limit, total),
+      stats,
+    });
+  }),
+);
+
+/**
+ * GET /api/bookings/owner - rentals placed against the owner's equipment.
+ */
+app.get(
+  '/api/bookings/owner',
+  verifyToken,
+  verifyOwner,
+  asyncHandler(async (req, res) => {
+    const { page, limit, skip } = parsePagination(req.query, 10);
+    const filter = { ownerEmail: req.user.email };
+    const status = String(req.query.status || '').trim().toLowerCase();
+    const paymentStatus = String(req.query.paymentStatus || '').trim().toLowerCase();
+    const search = String(req.query.search || '').trim();
+
+    if (BOOKING_STATUSES.includes(status)) filter.bookingStatus = status;
+    if (PAYMENT_STATUSES.includes(paymentStatus)) filter.paymentStatus = paymentStatus;
+    if (search) {
+      const regex = buildSafeRegex(search);
+      filter.$or = [
+        { equipmentName: regex },
+        { customerName: regex },
+        { customerEmail: regex },
+      ];
+    }
+
+    const [items, total, stats] = await Promise.all([
+      bookings.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).toArray(),
+      bookings.countDocuments(filter),
+      getBookingStatusStats({ ownerEmail: req.user.email }),
+    ]);
+
+    res.json({
+      success: true,
+      message: 'Equipment rentals loaded',
+      data: items.map(presentBooking),
+      pagination: paginationMeta(page, limit, total),
+      stats,
+    });
+  }),
+);
+
+/**
+ * GET /api/bookings - admin view of all rentals.
+ */
+app.get(
+  '/api/bookings',
+  verifyToken,
+  verifyAdmin,
+  asyncHandler(async (req, res) => {
+    const { page, limit, skip } = parsePagination(req.query, 10);
+    const filter = {};
+    const status = String(req.query.status || '').trim().toLowerCase();
+    const paymentStatus = String(req.query.paymentStatus || '').trim().toLowerCase();
+    const search = String(req.query.search || '').trim();
+
+    if (BOOKING_STATUSES.includes(status)) filter.bookingStatus = status;
+    if (PAYMENT_STATUSES.includes(paymentStatus)) filter.paymentStatus = paymentStatus;
+    if (search) {
+      const regex = buildSafeRegex(search);
+      filter.$or = [
+        { equipmentName: regex },
+        { customerName: regex },
+        { customerEmail: regex },
+        { ownerName: regex },
+        { ownerEmail: regex },
+      ];
+    }
+
+    const [items, total, stats] = await Promise.all([
+      bookings.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).toArray(),
+      bookings.countDocuments(filter),
+      getBookingStatusStats({}),
+    ]);
+
+    res.json({
+      success: true,
+      message: 'All rentals loaded',
+      data: items.map(presentBooking),
+      pagination: paginationMeta(page, limit, total),
+      stats,
+    });
+  }),
+);
+
+/**
+ * GET /api/bookings/:id - a participant (customer/owner) or an admin.
+ */
+app.get(
+  '/api/bookings/:id',
+  verifyToken,
+  asyncHandler(async (req, res) => {
+    const bookingId = toObjectId(req.params.id);
+    if (!bookingId) throw new ApiError(400, 'Invalid booking id.');
+
+    const booking = await bookings.findOne({ _id: bookingId });
+    if (!booking) throw new ApiError(404, 'Booking not found.');
+
+    const role = normalizeRole(req.user.role);
+    const isParticipant = booking.customerEmail === req.user.email || booking.ownerEmail === req.user.email;
+    if (role !== 'admin' && !isParticipant) {
+      throw new ApiError(403, 'You are not allowed to view this booking.');
+    }
+
+    sendSuccess(res, presentBooking(booking), 'Booking loaded');
+  }),
+);
+
+/**
+ * PATCH /api/bookings/:id/status - owner or admin updates the booking status.
+ */
+app.patch(
+  '/api/bookings/:id/status',
+  verifyToken,
+  requireRole('owner', 'admin'),
+  asyncHandler(async (req, res) => {
+    const bookingId = toObjectId(req.params.id);
+    if (!bookingId) throw new ApiError(400, 'Invalid booking id.');
+
+    const status = String(req.body?.status || req.body?.bookingStatus || '')
+      .trim()
+      .toLowerCase();
+    if (!BOOKING_STATUSES.includes(status)) {
+      throw new ApiError(400, `Booking status must be one of: ${BOOKING_STATUSES.join(', ')}.`);
+    }
+
+    const booking = await bookings.findOne({ _id: bookingId });
+    if (!booking) throw new ApiError(404, 'Booking not found.');
+
+    if (normalizeRole(req.user.role) === 'owner' && booking.ownerEmail !== req.user.email) {
+      throw new ApiError(403, 'You can only manage bookings for your own equipment.');
+    }
+    if (status === 'completed' && booking.paymentStatus !== 'paid') {
+      throw new ApiError(409, 'An unpaid booking cannot be marked as completed.');
+    }
+
+    const updates = { bookingStatus: status, updatedAt: new Date() };
+    if (status === 'completed') updates.completedAt = new Date();
+    if (status === 'cancelled') updates.cancelledAt = new Date();
+
+    const updated = await bookings.findOneAndUpdate(
+      { _id: bookingId },
+      { $set: updates },
+      { returnDocument: 'after' },
+    );
+
+    if (status === 'completed' && booking.bookingStatus !== 'completed') {
+      await equipment.updateOne(
+        { _id: toObjectId(booking.equipmentId) },
+        { $inc: { totalRentals: 1 } },
+      );
+      await notifyBookingCompleted(updated);
+    }
+
+    sendSuccess(res, presentBooking(updated), `Booking marked as ${status}.`);
+  }),
+);
+
+/* ==========================================================================
+ * 12. Health / root routes
  * ========================================================================== */
 
 app.get('/', (req, res) => {
@@ -1541,7 +1889,7 @@ app.get(
 );
 
 /* ==========================================================================
- * 12. 404 + global error handling
+ * 13. 404 + global error handling
  * ========================================================================== */
 
 app.use((req, res) => {
@@ -1565,7 +1913,7 @@ app.use((error, req, res, next) => {
 });
 
 /* ==========================================================================
- * 13. Bootstrap
+ * 14. Bootstrap
  * ========================================================================== */
 
 async function startServer() {
