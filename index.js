@@ -65,6 +65,14 @@ const ALLOWED_ORIGINS = (process.env.CLIENT_URLS || process.env.CLIENT_URL || 'h
   .map((origin) => origin.trim().replace(/\/$/, ''))
   .filter(Boolean);
 
+const CLIENT_URL = (
+  process.env.CLIENT_URL ||
+  ALLOWED_ORIGINS[0] ||
+  'http://localhost:3000'
+).replace(/\/$/, '');
+const PAYMENT_SUCCESS_PATH = process.env.PAYMENT_SUCCESS_PATH || '/payment/success';
+const PAYMENT_CANCEL_PATH = process.env.PAYMENT_CANCEL_PATH || '/payment/cancel';
+
 const stripe = process.env.STRIPE_SECRET_KEY ? new Stripe(process.env.STRIPE_SECRET_KEY) : null;
 const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'admin@equipmentrental.com').toLowerCase();
 const ADMIN_NAME = process.env.ADMIN_NAME || 'Platform Admin';
@@ -366,7 +374,13 @@ app.use(
   }),
 );
 
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({
+  limit: '2mb',
+  // Keep the raw buffer so the Stripe webhook signature can be verified.
+  verify: (req, res, buffer) => {
+    req.rawBody = buffer;
+  },
+}));
 app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 
 // Basic protection against credential brute-forcing.
@@ -1862,7 +1876,491 @@ app.patch(
 );
 
 /* ==========================================================================
- * 12. Health / root routes
+ * 12. Payments (Stripe Checkout)
+ * ========================================================================== */
+
+async function getPaymentStats(filter = {}) {
+  const rows = await payments
+    .aggregate([
+      { $match: filter },
+      { $group: { _id: '$paymentStatus', count: { $sum: 1 }, amount: { $sum: '$amount' } } },
+    ])
+    .toArray();
+
+  const stats = { total: 0, pending: 0, paid: 0, failed: 0, refunded: 0, totalRevenue: 0 };
+  rows.forEach((row) => {
+    stats[row._id] = row.count;
+    stats.total += row.count;
+    if (row._id === 'paid') stats.totalRevenue = roundMoney(row.amount);
+  });
+  return stats;
+}
+
+async function notifyBookingPaid(booking) {
+  const customerHtml = `
+    <div style="font-family:Arial,sans-serif;line-height:1.6;color:#0f172a">
+      <h2 style="margin:0 0 12px">Payment confirmed</h2>
+      <p>Hi ${booking.customerName},</p>
+      <p>Your payment for <strong>${booking.equipmentName}</strong> was successful.</p>
+      <p><strong>Booking amount:</strong> $${booking.totalAmount}<br/>
+      <strong>Rental period:</strong> ${new Date(booking.startDate).toDateString()} &rarr; ${new Date(
+        booking.endDate,
+      ).toDateString()}</p>
+      <p>Your booking is now confirmed. You can view it in your dashboard.</p>
+    </div>`;
+
+  const ownerHtml = `
+    <div style="font-family:Arial,sans-serif;line-height:1.6;color:#0f172a">
+      <h2 style="margin:0 0 12px">New paid booking</h2>
+      <p>Hi ${booking.ownerName},</p>
+      <p><strong>${booking.customerName}</strong> has paid for a rental of
+      <strong>${booking.equipmentName}</strong>.</p>
+      <p><strong>Quantity:</strong> ${booking.quantity}<br/>
+      <strong>Amount:</strong> $${booking.totalAmount}<br/>
+      <strong>Contact:</strong> ${booking.contactNumber}</p>
+    </div>`;
+
+  await Promise.all([
+    sendEmail({ to: booking.customerEmail, subject: `Payment confirmed - ${booking.equipmentName}`, html: customerHtml }),
+    sendEmail({ to: booking.ownerEmail, subject: `New paid rental - ${booking.equipmentName}`, html: ownerHtml }),
+  ]);
+}
+
+/**
+ * Marks a booking as paid and records the transaction in the payments
+ * collection. Safe to call more than once (verify endpoint + webhook).
+ */
+async function finalizeBookingPayment({ booking, sessionId, transactionId, amount, currency, provider }) {
+  const now = new Date();
+
+  const claimedBooking = await bookings.findOneAndUpdate(
+    { _id: booking._id, paymentStatus: { $ne: 'paid' } },
+    {
+      $set: {
+        paymentStatus: 'paid',
+        bookingStatus: booking.bookingStatus === 'pending' ? 'confirmed' : booking.bookingStatus,
+        transactionId: transactionId || sessionId,
+        paidAt: now,
+        updatedAt: now,
+      },
+    },
+    { returnDocument: 'after' },
+  );
+
+  const alreadyProcessed = !claimedBooking;
+  const updatedBooking = claimedBooking || (await bookings.findOne({ _id: booking._id }));
+
+  const paymentUpdate = {
+    bookingId: booking._id.toString(),
+    equipmentId: booking.equipmentId,
+    equipmentName: booking.equipmentName,
+    customerEmail: booking.customerEmail,
+    customerName: booking.customerName,
+    ownerEmail: booking.ownerEmail,
+    ownerName: booking.ownerName,
+    amount: roundMoney(amount ?? booking.totalAmount),
+    currency: String(currency || STRIPE_CURRENCY).toUpperCase(),
+    paymentStatus: 'paid',
+    provider: provider || (stripe ? 'stripe' : 'demo'),
+    stripeSessionId: sessionId,
+    transactionId: transactionId || sessionId,
+    paidAt: now,
+    updatedAt: now,
+  };
+
+  await payments.updateOne(
+    { stripeSessionId: sessionId },
+    { $set: paymentUpdate, $setOnInsert: { createdAt: now } },
+    { upsert: true },
+  );
+
+  const payment = await payments.findOne({ stripeSessionId: sessionId });
+  if (!alreadyProcessed) await notifyBookingPaid(updatedBooking);
+
+  return { booking: updatedBooking, payment, alreadyProcessed };
+}
+
+/**
+ * POST /api/payments/create-checkout-session
+ * Creates a Stripe Checkout session for a pending booking. When Stripe keys
+ * are not configured the endpoint returns a clearly-labelled demo checkout URL
+ * so the platform remains testable end-to-end.
+ */
+app.post(
+  '/api/payments/create-checkout-session',
+  verifyToken,
+  verifyRenter,
+  asyncHandler(async (req, res) => {
+    const bookingId = toObjectId(req.body?.bookingId);
+    if (!bookingId) throw new ApiError(400, 'A valid booking id is required.');
+
+    const booking = await bookings.findOne({ _id: bookingId });
+    if (!booking) throw new ApiError(404, 'Booking not found.');
+    if (booking.customerEmail !== req.user.email) {
+      throw new ApiError(403, 'You can only pay for your own bookings.');
+    }
+    if (booking.paymentStatus === 'paid') throw new ApiError(409, 'This booking has already been paid.');
+    if (booking.bookingStatus === 'cancelled') throw new ApiError(409, 'This booking was cancelled.');
+    if (!booking.totalAmount || booking.totalAmount <= 0) {
+      throw new ApiError(400, 'This booking has an invalid amount.');
+    }
+
+    const now = new Date();
+    let sessionId;
+    let url;
+    let provider;
+    let transactionId = null;
+
+    if (stripe) {
+      try {
+        const session = await stripe.checkout.sessions.create({
+          mode: 'payment',
+          customer_email: req.user.email,
+          client_reference_id: booking._id.toString(),
+          line_items: [
+            {
+              quantity: 1,
+              price_data: {
+                currency: STRIPE_CURRENCY,
+                unit_amount: Math.round(booking.totalAmount * 100),
+                product_data: {
+                  name: `${booking.equipmentName} rental`,
+                  description: `${booking.quantity} unit(s) for ${booking.rentalDays} day(s)`,
+                  ...(booking.equipmentImage && /^https?:\/\//i.test(booking.equipmentImage)
+                    ? { images: [booking.equipmentImage] }
+                    : {}),
+                },
+              },
+            },
+          ],
+          metadata: {
+            bookingId: booking._id.toString(),
+            customerEmail: booking.customerEmail,
+            ownerEmail: booking.ownerEmail,
+            equipmentId: booking.equipmentId,
+          },
+          success_url: `${CLIENT_URL}${PAYMENT_SUCCESS_PATH}?session_id={CHECKOUT_SESSION_ID}&booking_id=${booking._id}`,
+          cancel_url: `${CLIENT_URL}${PAYMENT_CANCEL_PATH}?booking_id=${booking._id}`,
+        });
+
+        sessionId = session.id;
+        url = session.url;
+        provider = 'stripe';
+      } catch (error) {
+        console.error('[stripe] Checkout creation failed:', error.message);
+        throw new ApiError(502, 'Unable to start Stripe Checkout. Please try again.');
+      }
+    } else {
+      sessionId = `demo_${booking._id}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const params = new URLSearchParams({
+        session_id: sessionId,
+        booking_id: booking._id.toString(),
+        demo: '1',
+      });
+      url = `${CLIENT_URL}${PAYMENT_SUCCESS_PATH}?${params.toString()}`;
+      provider = 'demo';
+    }
+
+    await payments.insertOne({
+      bookingId: booking._id.toString(),
+      equipmentId: booking.equipmentId,
+      equipmentName: booking.equipmentName,
+      customerEmail: booking.customerEmail,
+      customerName: booking.customerName,
+      ownerEmail: booking.ownerEmail,
+      ownerName: booking.ownerName,
+      amount: booking.totalAmount,
+      currency: STRIPE_CURRENCY.toUpperCase(),
+      paymentStatus: 'pending',
+      provider,
+      stripeSessionId: sessionId,
+      transactionId,
+      paidAt: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    sendSuccess(
+      res,
+      {
+        url,
+        sessionId,
+        amount: booking.totalAmount,
+        currency: STRIPE_CURRENCY.toUpperCase(),
+        demo: !stripe,
+      },
+      stripe ? 'Stripe Checkout session created' : 'Demo checkout session created',
+      201,
+    );
+  }),
+);
+
+/**
+ * GET /api/payments/verify?session_id=...
+ * Called by the client success page after Stripe redirects back.
+ */
+app.get(
+  '/api/payments/verify',
+  verifyToken,
+  verifyRenter,
+  asyncHandler(async (req, res) => {
+    const sessionId = String(req.query.session_id || '').trim();
+    if (!sessionId) throw new ApiError(400, 'A Stripe session id is required.');
+
+    let booking = null;
+    let paymentRecord = await payments.findOne({ stripeSessionId: sessionId });
+    let amount = null;
+    let currency = STRIPE_CURRENCY;
+    let provider = 'demo';
+    let transactionId = sessionId;
+
+    if (sessionId.startsWith('demo_')) {
+      if (!paymentRecord) throw new ApiError(404, 'Payment session not found.');
+      if (paymentRecord.customerEmail !== req.user.email) {
+        throw new ApiError(403, 'This payment session belongs to another account.');
+      }
+      booking = await bookings.findOne({ _id: toObjectId(paymentRecord.bookingId) });
+      if (!booking) throw new ApiError(404, 'Booking not found.');
+      amount = paymentRecord.amount;
+    } else {
+      if (!stripe) {
+        throw new ApiError(400, 'Stripe is not configured on this server. Use the demo checkout instead.');
+      }
+
+      let session;
+      try {
+        session = await stripe.checkout.sessions.retrieve(sessionId);
+      } catch (error) {
+        throw new ApiError(400, 'Unable to retrieve this Stripe Checkout session.');
+      }
+
+      if (session.payment_status !== 'paid') {
+        throw new ApiError(402, 'Payment has not been completed yet.');
+      }
+
+      const bookingId = session.metadata?.bookingId || session.client_reference_id;
+      booking = bookingId ? await bookings.findOne({ _id: toObjectId(bookingId) }) : null;
+      if (!booking) throw new ApiError(404, 'Booking not found for this payment.');
+      if (booking.customerEmail !== req.user.email) {
+        throw new ApiError(403, 'This payment session belongs to another account.');
+      }
+
+      amount = (session.amount_total || 0) / 100;
+      currency = session.currency || STRIPE_CURRENCY;
+      provider = 'stripe';
+      transactionId =
+        (typeof session.payment_intent === 'string' ? session.payment_intent : session.payment_intent?.id) ||
+        session.id;
+
+      if (Math.abs(amount - booking.totalAmount) > 0.01) {
+        throw new ApiError(409, 'The paid amount does not match the booking total.');
+      }
+    }
+
+    if (booking.bookingStatus === 'cancelled') {
+      throw new ApiError(409, 'This booking was cancelled and can no longer be paid.');
+    }
+
+    if (booking.paymentStatus === 'paid') {
+      const existingPayment = paymentRecord || (await payments.findOne({ stripeSessionId: sessionId }));
+      return sendSuccess(
+        res,
+        {
+          booking: presentBooking(booking),
+          payment: sanitizeDocument(existingPayment),
+          alreadyProcessed: true,
+        },
+        'Payment was already confirmed',
+      );
+    }
+
+    const result = await finalizeBookingPayment({
+      booking,
+      sessionId,
+      transactionId,
+      amount,
+      currency,
+      provider,
+    });
+
+    return sendSuccess(
+      res,
+      {
+        booking: presentBooking(result.booking),
+        payment: sanitizeDocument(result.payment),
+        alreadyProcessed: result.alreadyProcessed,
+      },
+      'Payment confirmed. Your booking is now active.',
+    );
+  }),
+);
+
+/**
+ * POST /api/payments/webhook - Stripe webhook (signature verified with raw body).
+ */
+app.post(
+  '/api/payments/webhook',
+  asyncHandler(async (req, res) => {
+    if (!stripe) {
+      return res.status(200).json({ received: true, mode: 'demo', message: 'Stripe is not configured.' });
+    }
+    if (!process.env.STRIPE_WEBHOOK_SECRET) {
+      throw new ApiError(400, 'STRIPE_WEBHOOK_SECRET is not configured on this server.');
+    }
+
+    const signature = req.headers['stripe-signature'];
+    if (!signature) throw new ApiError(400, 'Missing Stripe signature header.');
+
+    let event;
+    try {
+      event = stripe.webhooks.constructEvent(
+        req.rawBody,
+        signature,
+        process.env.STRIPE_WEBHOOK_SECRET,
+      );
+    } catch (error) {
+      throw new ApiError(400, `Stripe webhook signature verification failed: ${error.message}`);
+    }
+
+    if (
+      event.type === 'checkout.session.completed' ||
+      event.type === 'checkout.session.async_payment_succeeded'
+    ) {
+      const session = event.data.object;
+      if (session.payment_status === 'paid') {
+        const bookingId = session.metadata?.bookingId || session.client_reference_id;
+        const booking = bookingId ? await bookings.findOne({ _id: toObjectId(bookingId) }) : null;
+
+        if (booking && booking.paymentStatus !== 'paid' && booking.bookingStatus !== 'cancelled') {
+          await finalizeBookingPayment({
+            booking,
+            sessionId: session.id,
+            transactionId:
+              (typeof session.payment_intent === 'string'
+                ? session.payment_intent
+                : session.payment_intent?.id) || session.id,
+            amount: (session.amount_total || 0) / 100,
+            currency: session.currency || STRIPE_CURRENCY,
+            provider: 'stripe',
+          });
+        }
+      }
+    }
+
+    if (event.type === 'checkout.session.async_payment_failed') {
+      const session = event.data.object;
+      await payments.updateOne(
+        { stripeSessionId: session.id },
+        { $set: { paymentStatus: 'failed', updatedAt: new Date() } },
+      );
+    }
+
+    return res.json({ received: true });
+  }),
+);
+
+/**
+ * GET /api/payments/my - customer payment history.
+ */
+app.get(
+  '/api/payments/my',
+  verifyToken,
+  verifyRenter,
+  asyncHandler(async (req, res) => {
+    const { page, limit, skip } = parsePagination(req.query, 10);
+    const filter = { customerEmail: req.user.email };
+    const status = String(req.query.status || '').trim().toLowerCase();
+    if (PAYMENT_STATUSES.includes(status)) filter.paymentStatus = status;
+
+    const [items, total, stats] = await Promise.all([
+      payments.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).toArray(),
+      payments.countDocuments(filter),
+      getPaymentStats({ customerEmail: req.user.email }),
+    ]);
+
+    res.json({
+      success: true,
+      message: 'Payments loaded',
+      data: items.map(sanitizeDocument),
+      pagination: paginationMeta(page, limit, total),
+      stats,
+    });
+  }),
+);
+
+/**
+ * GET /api/payments/owner - payments received for the owner's equipment.
+ */
+app.get(
+  '/api/payments/owner',
+  verifyToken,
+  verifyOwner,
+  asyncHandler(async (req, res) => {
+    const { page, limit, skip } = parsePagination(req.query, 10);
+    const filter = { ownerEmail: req.user.email };
+    const status = String(req.query.status || '').trim().toLowerCase();
+    if (PAYMENT_STATUSES.includes(status)) filter.paymentStatus = status;
+
+    const [items, total, stats] = await Promise.all([
+      payments.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).toArray(),
+      payments.countDocuments(filter),
+      getPaymentStats({ ownerEmail: req.user.email }),
+    ]);
+
+    res.json({
+      success: true,
+      message: 'Owner payments loaded',
+      data: items.map(sanitizeDocument),
+      pagination: paginationMeta(page, limit, total),
+      stats,
+    });
+  }),
+);
+
+/**
+ * GET /api/payments - admin view of every transaction.
+ */
+app.get(
+  '/api/payments',
+  verifyToken,
+  verifyAdmin,
+  asyncHandler(async (req, res) => {
+    const { page, limit, skip } = parsePagination(req.query, 10);
+    const filter = {};
+    const status = String(req.query.status || '').trim().toLowerCase();
+    const search = String(req.query.search || '').trim();
+
+    if (PAYMENT_STATUSES.includes(status)) filter.paymentStatus = status;
+    if (search) {
+      const regex = buildSafeRegex(search);
+      filter.$or = [
+        { equipmentName: regex },
+        { customerName: regex },
+        { customerEmail: regex },
+        { ownerName: regex },
+        { ownerEmail: regex },
+        { transactionId: regex },
+      ];
+    }
+
+    const [items, total, stats] = await Promise.all([
+      payments.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).toArray(),
+      payments.countDocuments(filter),
+      getPaymentStats({}),
+    ]);
+
+    res.json({
+      success: true,
+      message: 'All payments loaded',
+      data: items.map(sanitizeDocument),
+      pagination: paginationMeta(page, limit, total),
+      stats,
+    });
+  }),
+);
+
+/* ==========================================================================
+ * 13. Health / root routes
  * ========================================================================== */
 
 app.get('/', (req, res) => {
@@ -1889,7 +2387,7 @@ app.get(
 );
 
 /* ==========================================================================
- * 13. 404 + global error handling
+ * 14. 404 + global error handling
  * ========================================================================== */
 
 app.use((req, res) => {
@@ -1913,7 +2411,7 @@ app.use((error, req, res, next) => {
 });
 
 /* ==========================================================================
- * 14. Bootstrap
+ * 15. Bootstrap
  * ========================================================================== */
 
 async function startServer() {
