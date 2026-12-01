@@ -2648,7 +2648,100 @@ app.get(
 );
 
 /* ==========================================================================
- * 14. Health / root routes
+ * 14. Reviews
+ * ========================================================================== */
+
+const presentReview = (document) => {
+  if (!document) return null;
+  return sanitizeDocument(document);
+};
+
+/**
+ * GET /api/reviews - public customer testimonials for the home page.
+ */
+app.get(
+  '/api/reviews',
+  asyncHandler(async (req, res) => {
+    const { page, limit, skip } = parsePagination(req.query, 6);
+    const [items, total] = await Promise.all([
+      reviews.find({}).sort({ createdAt: -1 }).skip(skip).limit(limit).toArray(),
+      reviews.countDocuments({}),
+    ]);
+
+    res.json({
+      success: true,
+      message: 'Reviews loaded',
+      data: items.map(presentReview),
+      pagination: paginationMeta(page, limit, total),
+    });
+  }),
+);
+
+/**
+ * POST /api/reviews - only customers with a completed rental may review.
+ */
+app.post(
+  '/api/reviews',
+  verifyToken,
+  verifyCustomer,
+  asyncHandler(async (req, res) => {
+    const rating = Number(req.body?.rating);
+    const comment = String(req.body?.comment || '').trim();
+
+    if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+      throw new ApiError(400, 'Rating must be a whole number between 1 and 5.');
+    }
+    if (comment.length < 10 || comment.length > 600) {
+      throw new ApiError(400, 'Review comment must be between 10 and 600 characters.');
+    }
+
+    const [completedBooking, existingReview] = await Promise.all([
+      bookings.findOne({ customerEmail: req.user.email, bookingStatus: 'completed' }),
+      reviews.findOne({ customerEmail: req.user.email }),
+    ]);
+
+    if (!completedBooking) {
+      throw new ApiError(403, 'You can leave a review after completing at least one rental.');
+    }
+    if (existingReview) {
+      throw new ApiError(409, 'You have already submitted a review. Thank you!');
+    }
+
+    const document = {
+      customerEmail: req.user.email,
+      name: req.user.name,
+      photoURL: req.user.photoURL || '',
+      rating,
+      comment,
+      equipmentName: completedBooking.equipmentName,
+      createdAt: new Date(),
+    };
+
+    const result = await reviews.insertOne(document);
+    sendSuccess(res, presentReview({ ...document, _id: result.insertedId }), 'Thank you for your review!', 201);
+  }),
+);
+
+/**
+ * DELETE /api/reviews/:id - admin moderation.
+ */
+app.delete(
+  '/api/reviews/:id',
+  verifyToken,
+  verifyAdmin,
+  asyncHandler(async (req, res) => {
+    const reviewId = toObjectId(req.params.id);
+    if (!reviewId) throw new ApiError(400, 'Invalid review id.');
+
+    const result = await reviews.deleteOne({ _id: reviewId });
+    if (!result.deletedCount) throw new ApiError(404, 'Review not found.');
+
+    sendSuccess(res, { deletedId: reviewId.toString() }, 'Review deleted');
+  }),
+);
+
+/* ==========================================================================
+ * 15. Health / root routes
  * ========================================================================== */
 
 app.get('/', (req, res) => {
@@ -2675,7 +2768,7 @@ app.get(
 );
 
 /* ==========================================================================
- * 15. 404 + global error handling
+ * 16. 404 + global error handling
  * ========================================================================== */
 
 app.use((req, res) => {
@@ -2699,7 +2792,7 @@ app.use((error, req, res, next) => {
 });
 
 /* ==========================================================================
- * 16. Bootstrap
+ * 17. Bootstrap
  * ========================================================================== */
 
 async function startServer() {
