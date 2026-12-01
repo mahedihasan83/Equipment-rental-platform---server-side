@@ -379,7 +379,248 @@ const authLimiter = rateLimit({
 });
 
 /* ==========================================================================
- * 6. Health / root routes
+ * 6. Authentication & role-based authorization
+ * ========================================================================== */
+
+const verifyToken = asyncHandler(async (req, res, next) => {
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+
+  if (!token) {
+    throw new ApiError(401, 'Access denied. Please sign in to continue.');
+  }
+
+  let decoded;
+  try {
+    decoded = jwt.verify(token, JWT_SECRET);
+  } catch (error) {
+    throw new ApiError(
+      401,
+      error.name === 'TokenExpiredError'
+        ? 'Your session has expired. Please sign in again.'
+        : 'Invalid authentication token.',
+    );
+  }
+
+  const user = await users.findOne({ _id: toObjectId(decoded.id) });
+  if (!user) throw new ApiError(401, 'This account no longer exists.');
+  if (user.status === 'blocked') throw new ApiError(403, 'This account has been blocked by an administrator.');
+
+  // Always resolve the role from the database so role changes take effect immediately.
+  req.user = sanitizeUser(user);
+  req.dbUser = user;
+  req.token = token;
+  next();
+});
+
+const requireRole = (...allowedRoles) => (req, res, next) => {
+  if (!req.user) return next(new ApiError(401, 'Authentication is required.'));
+  const role = normalizeRole(req.user.role);
+  const allowed = allowedRoles.map(normalizeRole);
+  if (!allowed.includes(role)) {
+    return next(
+      new ApiError(403, `Access denied. This action requires ${allowed.join(' or ')} access.`),
+    );
+  }
+  return next();
+};
+
+// Challenge 2: custom role middlewares.
+const verifyRenter = requireRole('customer');
+const verifyCustomer = verifyRenter;
+const verifyOwner = requireRole('owner');
+const verifyAdmin = requireRole('admin');
+
+const sendAuthResponse = (res, user, message, status = 200) => {
+  const token = signToken(user);
+  const account = sanitizeUser(user);
+  return res.status(status).json({
+    success: true,
+    message,
+    token,
+    user: account,
+    data: { token, user: account },
+  });
+};
+
+const validateRegistration = ({ name, email, password }) => {
+  const errors = [];
+  if (!name || String(name).trim().length < 2) errors.push('Name must be at least 2 characters long.');
+  if (!email || !isValidEmail(email)) errors.push('A valid email address is required.');
+  if (!password) {
+    errors.push('Password is required.');
+  } else if (!PASSWORD_REGEX.test(String(password))) {
+    errors.push(
+      'Password must contain at least one uppercase letter, one lowercase letter and be at least 6 characters long.',
+    );
+  }
+  if (password && String(password).length > 100) errors.push('Password is too long.');
+  return errors;
+};
+
+/**
+ * POST /api/auth/register
+ * Email + password registration. Public users always start as a customer.
+ */
+app.post(
+  '/api/auth/register',
+  authLimiter,
+  asyncHandler(async (req, res) => {
+    const { name, email, photoURL } = req.body || {};
+    const password = req.body?.password;
+    const errors = validateRegistration({ name, email, password });
+    if (errors.length) throw new ApiError(400, errors[0], errors);
+
+    const normalizedEmail = String(email).trim().toLowerCase();
+    const existing = await users.findOne({ email: normalizedEmail });
+    if (existing) throw new ApiError(409, 'An account with this email already exists. Please sign in.');
+
+    const now = new Date();
+    const document = {
+      name: String(name).trim(),
+      email: normalizedEmail,
+      password: await bcrypt.hash(String(password), 10),
+      photoURL:
+        (photoURL || '').trim() ||
+        `${DEFAULT_AVATAR}${encodeURIComponent(String(name).trim().replace(/\s+/g, '+'))}`,
+      role: 'customer',
+      phone: '',
+      address: '',
+      provider: 'credentials',
+      status: 'active',
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const result = await users.insertOne(document);
+    const user = { ...document, _id: result.insertedId };
+    sendAuthResponse(res, user, 'Registration successful. Welcome aboard!', 201);
+  }),
+);
+
+/**
+ * POST /api/auth/login
+ */
+app.post(
+  '/api/auth/login',
+  authLimiter,
+  asyncHandler(async (req, res) => {
+    const { email, password } = req.body || {};
+    if (!email || !password) throw new ApiError(400, 'Email and password are required.');
+
+    const user = await users.findOne({ email: String(email).trim().toLowerCase() });
+    if (!user) throw new ApiError(401, 'Invalid email or password.');
+    if (!user.password) {
+      throw new ApiError(401, 'This account was created with Google. Please continue with Google.');
+    }
+
+    const passwordMatches = await bcrypt.compare(String(password), user.password);
+    if (!passwordMatches) throw new ApiError(401, 'Invalid email or password.');
+    if (user.status === 'blocked') throw new ApiError(403, 'This account has been blocked by an administrator.');
+
+    await users.updateOne({ _id: user._id }, { $set: { lastLoginAt: new Date() } });
+    sendAuthResponse(res, user, `Welcome back, ${user.name}!`);
+  }),
+);
+
+/**
+ * POST /api/auth/google
+ * Accepts a Google ID token (preferred, verified against Google) or the profile
+ * returned by the client-side social login bridge.
+ */
+app.post(
+  '/api/auth/google',
+  authLimiter,
+  asyncHandler(async (req, res) => {
+    const { idToken, email, name, photoURL } = req.body || {};
+    let profile = null;
+
+    if (idToken) {
+      let payload;
+      try {
+        const response = await fetch(
+          `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`,
+        );
+        payload = await response.json();
+        if (!response.ok || payload.error_description) throw new Error(payload.error_description || 'Invalid token');
+      } catch (error) {
+        throw new ApiError(401, `Google sign-in could not be verified: ${error.message}`);
+      }
+
+      if (process.env.GOOGLE_CLIENT_ID && payload.aud !== process.env.GOOGLE_CLIENT_ID) {
+        throw new ApiError(401, 'Google token audience does not match this application.');
+      }
+      if (String(payload.email_verified) !== 'true') {
+        throw new ApiError(401, 'Google account email is not verified.');
+      }
+      profile = {
+        email: payload.email,
+        name: payload.name || payload.email?.split('@')[0],
+        photoURL: payload.picture,
+      };
+    } else {
+      if (!email || !isValidEmail(email)) throw new ApiError(400, 'A valid Google email is required.');
+      profile = {
+        email: String(email).trim().toLowerCase(),
+        name: String(name || email.split('@')[0]).trim(),
+        photoURL: photoURL || '',
+      };
+    }
+
+    const normalizedEmail = String(profile.email).trim().toLowerCase();
+    let user = await users.findOne({ email: normalizedEmail });
+
+    if (!user) {
+      const now = new Date();
+      const document = {
+        name: profile.name || normalizedEmail.split('@')[0],
+        email: normalizedEmail,
+        // Google accounts never use password login, but the field stays present.
+        password: null,
+        photoURL:
+          profile.photoURL ||
+          `${DEFAULT_AVATAR}${encodeURIComponent((profile.name || normalizedEmail).replace(/\s+/g, '+'))}`,
+        role: 'customer', // Google sign-ups are always customers by default.
+        phone: '',
+        address: '',
+        provider: 'google',
+        status: 'active',
+        createdAt: now,
+        updatedAt: now,
+      };
+      const result = await users.insertOne(document);
+      user = { ...document, _id: result.insertedId };
+    } else {
+      if (user.status === 'blocked') throw new ApiError(403, 'This account has been blocked by an administrator.');
+      await users.updateOne(
+        { _id: user._id },
+        {
+          $set: {
+            lastLoginAt: new Date(),
+            ...(user.photoURL ? {} : { photoURL: profile.photoURL || user.photoURL }),
+            ...(user.provider ? {} : { provider: 'google' }),
+          },
+        },
+      );
+    }
+
+    sendAuthResponse(res, user, `Welcome back, ${user.name}!`);
+  }),
+);
+
+/**
+ * GET /api/auth/me - used by the client to rehydrate the session on reload.
+ */
+app.get(
+  '/api/auth/me',
+  verifyToken,
+  asyncHandler(async (req, res) => {
+    sendSuccess(res, sanitizeUser(req.dbUser), 'Authenticated user');
+  }),
+);
+
+/* ==========================================================================
+ * 7. Health / root routes
  * ========================================================================== */
 
 app.get('/', (req, res) => {
@@ -406,7 +647,7 @@ app.get(
 );
 
 /* ==========================================================================
- * 7. 404 + global error handling
+ * 8. 404 + global error handling
  * ========================================================================== */
 
 app.use((req, res) => {
@@ -430,7 +671,7 @@ app.use((error, req, res, next) => {
 });
 
 /* ==========================================================================
- * 8. Bootstrap
+ * 9. Bootstrap
  * ========================================================================== */
 
 async function startServer() {
