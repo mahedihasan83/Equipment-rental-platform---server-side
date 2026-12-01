@@ -2360,7 +2360,295 @@ app.get(
 );
 
 /* ==========================================================================
- * 13. Health / root routes
+ * 13. Dashboard analytics (admin + owner)
+ * ========================================================================== */
+
+function buildMonthlyMap() {
+  const map = new Map();
+  buildMonthBuckets(12).forEach((bucket) => {
+    map.set(bucket.key, { month: bucket.key, label: bucket.label, year: bucket.year, bookings: 0, revenue: 0, users: 0 });
+  });
+  return map;
+}
+
+/**
+ * GET /api/analytics/admin - platform-wide metrics for the admin dashboard.
+ */
+app.get(
+  '/api/analytics/admin',
+  verifyToken,
+  verifyAdmin,
+  asyncHandler(async (req, res) => {
+    const now = new Date();
+    const startOfMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+    const since = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 11, 1));
+
+    const [totalUsers, userRoleRows, totalEquipment, equipmentStatusRows, totalBookings, bookingStats, paymentStats, newUsersThisMonth] =
+      await Promise.all([
+        users.countDocuments({}),
+        users.aggregate([{ $group: { _id: '$role', count: { $sum: 1 } } }]).toArray(),
+        equipment.countDocuments({}),
+        equipment.aggregate([{ $group: { _id: '$status', count: { $sum: 1 } } }]).toArray(),
+        bookings.countDocuments({}),
+        getBookingStatusStats({}),
+        getPaymentStats({}),
+        users.countDocuments({ createdAt: { $gte: startOfMonth } }),
+      ]);
+
+    const [bookingMonthRows, revenueMonthRows, userMonthRows, categoryRows, topEquipmentRows, recentBookings] =
+      await Promise.all([
+        bookings
+          .aggregate([
+            { $match: { createdAt: { $gte: since } } },
+            {
+              $group: {
+                _id: { $dateToString: { format: '%Y-%m', date: '$createdAt' } },
+                bookings: { $sum: 1 },
+              },
+            },
+          ])
+          .toArray(),
+        payments
+          .aggregate([
+            { $match: { paymentStatus: 'paid', paidAt: { $gte: since } } },
+            {
+              $group: {
+                _id: { $dateToString: { format: '%Y-%m', date: '$paidAt' } },
+                revenue: { $sum: '$amount' },
+              },
+            },
+          ])
+          .toArray(),
+        users
+          .aggregate([
+            { $match: { createdAt: { $gte: since } } },
+            {
+              $group: {
+                _id: { $dateToString: { format: '%Y-%m', date: '$createdAt' } },
+                users: { $sum: 1 },
+              },
+            },
+          ])
+          .toArray(),
+        equipment
+          .aggregate([
+            {
+              $group: {
+                _id: '$category',
+                total: { $sum: 1 },
+                approved: { $sum: { $cond: [{ $eq: ['$status', 'approved'] }, 1, 0] } },
+              },
+            },
+            { $sort: { total: -1 } },
+          ])
+          .toArray(),
+        bookings
+          .aggregate([
+            { $match: { paymentStatus: 'paid' } },
+            {
+              $group: {
+                _id: '$equipmentId',
+                name: { $first: '$equipmentName' },
+                image: { $first: '$equipmentImage' },
+                rentals: { $sum: 1 },
+                revenue: { $sum: '$totalAmount' },
+              },
+            },
+            { $sort: { revenue: -1 } },
+            { $limit: 5 },
+          ])
+          .toArray(),
+        bookings.find({}).sort({ createdAt: -1 }).limit(6).toArray(),
+      ]);
+
+    const monthlyMap = buildMonthlyMap();
+    bookingMonthRows.forEach((row) => {
+      const entry = monthlyMap.get(row._id);
+      if (entry) entry.bookings = row.bookings;
+    });
+    revenueMonthRows.forEach((row) => {
+      const entry = monthlyMap.get(row._id);
+      if (entry) entry.revenue = roundMoney(row.revenue);
+    });
+    userMonthRows.forEach((row) => {
+      const entry = monthlyMap.get(row._id);
+      if (entry) entry.users = row.users;
+    });
+
+    const usersByRole = { customer: 0, owner: 0, admin: 0 };
+    userRoleRows.forEach((row) => {
+      usersByRole[normalizeRole(row._id)] = row.count;
+    });
+
+    const equipmentByStatus = { pending: 0, approved: 0, rejected: 0 };
+    equipmentStatusRows.forEach((row) => {
+      equipmentByStatus[row._id] = row.count;
+    });
+
+    sendSuccess(res, {
+      overview: {
+        totalUsers,
+        newUsersThisMonth,
+        totalEquipment,
+        totalBookings,
+        pendingApprovals: equipmentByStatus.pending,
+        completedRentals: bookingStats.completed,
+        totalRevenue: paymentStats.totalRevenue,
+        activeRentals: bookingStats.confirmed,
+      },
+      users: { total: totalUsers, byRole: usersByRole },
+      equipment: { total: totalEquipment, byStatus: equipmentByStatus },
+      bookings: { total: totalBookings, byStatus: bookingStats },
+      payments: paymentStats,
+      monthly: Array.from(monthlyMap.values()),
+      categories: categoryRows.map((row) => ({
+        category: row._id,
+        total: row.total,
+        approved: row.approved,
+      })),
+      topEquipment: topEquipmentRows.map((row) => ({
+        equipmentId: row._id,
+        name: row.name,
+        image: row.image,
+        rentals: row.rentals,
+        revenue: roundMoney(row.revenue),
+      })),
+      recentBookings: recentBookings.map(presentBooking),
+    });
+  }),
+);
+
+/**
+ * GET /api/analytics/owner - performance metrics for the signed-in owner.
+ */
+app.get(
+  '/api/analytics/owner',
+  verifyToken,
+  verifyOwner,
+  asyncHandler(async (req, res) => {
+    const ownerEmail = req.user.email;
+    const now = new Date();
+    const startOfMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+    const since = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 11, 1));
+    const ownerFilter = { ownerEmail };
+
+    const [totalEquipment, equipmentStatusRows, totalBookings, bookingStats, paymentStats, thisMonthEarningsRows] =
+      await Promise.all([
+        equipment.countDocuments(ownerFilter),
+        equipment
+          .aggregate([
+            { $match: ownerFilter },
+            { $group: { _id: '$status', count: { $sum: 1 } } },
+          ])
+          .toArray(),
+        bookings.countDocuments(ownerFilter),
+        getBookingStatusStats(ownerFilter),
+        getPaymentStats({ ownerEmail, paymentStatus: 'paid' }),
+        payments
+          .aggregate([
+            { $match: { ownerEmail, paymentStatus: 'paid', paidAt: { $gte: startOfMonth } } },
+            { $group: { _id: null, total: { $sum: '$amount' } } },
+          ])
+          .toArray(),
+      ]);
+
+    const [bookingMonthRows, earningMonthRows, topEquipmentRows, recentBookings] = await Promise.all([
+      bookings
+        .aggregate([
+          { $match: { ownerEmail, createdAt: { $gte: since } } },
+          {
+            $group: {
+              _id: { $dateToString: { format: '%Y-%m', date: '$createdAt' } },
+              bookings: { $sum: 1 },
+            },
+          },
+        ])
+        .toArray(),
+      payments
+        .aggregate([
+          { $match: { ownerEmail, paymentStatus: 'paid', paidAt: { $gte: since } } },
+          {
+            $group: {
+              _id: { $dateToString: { format: '%Y-%m', date: '$paidAt' } },
+              revenue: { $sum: '$amount' },
+            },
+          },
+        ])
+        .toArray(),
+      bookings
+        .aggregate([
+          { $match: { ownerEmail, paymentStatus: 'paid' } },
+          {
+            $group: {
+              _id: '$equipmentId',
+              name: { $first: '$equipmentName' },
+              image: { $first: '$equipmentImage' },
+              rentals: { $sum: 1 },
+              revenue: { $sum: '$totalAmount' },
+            },
+          },
+          { $sort: { revenue: -1 } },
+          { $limit: 5 },
+        ])
+        .toArray(),
+      bookings.find(ownerFilter).sort({ createdAt: -1 }).limit(6).toArray(),
+    ]);
+
+    const monthlyMap = buildMonthlyMap();
+    bookingMonthRows.forEach((row) => {
+      const entry = monthlyMap.get(row._id);
+      if (entry) entry.bookings = row.bookings;
+    });
+    earningMonthRows.forEach((row) => {
+      const entry = monthlyMap.get(row._id);
+      if (entry) entry.revenue = roundMoney(row.revenue);
+    });
+
+    const equipmentByStatus = { pending: 0, approved: 0, rejected: 0 };
+    equipmentStatusRows.forEach((row) => {
+      equipmentByStatus[row._id] = row.count;
+    });
+
+    const totalEarnings = paymentStats.totalRevenue;
+    const paidRentals = paymentStats.paid;
+
+    sendSuccess(res, {
+      overview: {
+        totalListedEquipment: totalEquipment,
+        approvedEquipment: equipmentByStatus.approved,
+        pendingApprovals: equipmentByStatus.pending,
+        totalBookings,
+        activeRentals: bookingStats.confirmed,
+        pendingRequests: bookingStats.pending,
+        completedRentals: bookingStats.completed,
+        cancelledRentals: bookingStats.cancelled,
+        totalEarnings,
+        thisMonthEarnings: roundMoney(thisMonthEarningsRows[0]?.total || 0),
+        averageRentalValue: paidRentals ? roundMoney(totalEarnings / paidRentals) : 0,
+      },
+      equipment: { total: totalEquipment, byStatus: equipmentByStatus },
+      bookings: { total: totalBookings, byStatus: bookingStats },
+      monthly: Array.from(monthlyMap.values()),
+      monthlyEarnings: Array.from(monthlyMap.values()).map((entry) => ({
+        month: entry.month,
+        label: entry.label,
+        year: entry.year,
+        earnings: entry.revenue,
+      })),
+      topEquipment: topEquipmentRows.map((row) => ({
+        equipmentId: row._id,
+        name: row.name,
+        image: row.image,
+        rentals: row.rentals,
+        revenue: roundMoney(row.revenue),
+      })),
+      recentBookings: recentBookings.map(presentBooking),
+    });
+  }),
+);
+
+/* ==========================================================================
+ * 14. Health / root routes
  * ========================================================================== */
 
 app.get('/', (req, res) => {
@@ -2387,7 +2675,7 @@ app.get(
 );
 
 /* ==========================================================================
- * 14. 404 + global error handling
+ * 15. 404 + global error handling
  * ========================================================================== */
 
 app.use((req, res) => {
@@ -2411,7 +2699,7 @@ app.use((error, req, res, next) => {
 });
 
 /* ==========================================================================
- * 15. Bootstrap
+ * 16. Bootstrap
  * ========================================================================== */
 
 async function startServer() {
