@@ -2767,6 +2767,90 @@ app.get(
   }),
 );
 
+/**
+ * Cron task: rentals whose end date has passed are closed automatically.
+ * - Paid bookings become "completed" (and increment the equipment rental count).
+ * - Unpaid bookings are cancelled so stale requests do not linger.
+ */
+async function completeExpiredBookings() {
+  if (!bookings) return { completed: 0, cancelled: 0 };
+
+  const cutoff = startOfDay(new Date());
+  const now = new Date();
+  const expired = await bookings
+    .find({
+      bookingStatus: { $in: ['pending', 'confirmed'] },
+      endDate: { $lt: cutoff },
+    })
+    .toArray();
+
+  let completed = 0;
+  let cancelled = 0;
+
+  for (const booking of expired) {
+    if (booking.paymentStatus === 'paid') {
+      const result = await bookings.updateOne(
+        { _id: booking._id, bookingStatus: { $in: ['pending', 'confirmed'] } },
+        { $set: { bookingStatus: 'completed', completedAt: now, updatedAt: now } },
+      );
+
+      if (result.modifiedCount) {
+        completed += 1;
+        await equipment.updateOne(
+          { _id: toObjectId(booking.equipmentId) },
+          { $inc: { totalRentals: 1 } },
+        );
+        await notifyBookingCompleted(booking);
+      }
+    } else {
+      const result = await bookings.updateOne(
+        { _id: booking._id, bookingStatus: { $in: ['pending', 'confirmed'] } },
+        {
+          $set: {
+            bookingStatus: 'cancelled',
+            cancelledAt: now,
+            cancellationReason: 'Rental end date passed without a completed payment.',
+            updatedAt: now,
+          },
+        },
+      );
+      if (result.modifiedCount) cancelled += 1;
+    }
+  }
+
+  if (completed || cancelled) {
+    console.log(`[cron] Expired rentals processed: ${completed} completed, ${cancelled} cancelled`);
+  }
+  return { completed, cancelled };
+}
+
+function startCronJobs() {
+  const schedule = process.env.CRON_SCHEDULE || '5 0 * * *';
+  const timezone = process.env.CRON_TIMEZONE || 'UTC';
+
+  if (!cron.validate(schedule)) {
+    console.warn(`[cron] Invalid CRON_SCHEDULE "${schedule}". Falling back to "5 0 * * *".`);
+  }
+
+  const expression = cron.validate(schedule) ? schedule : '5 0 * * *';
+  cron.schedule(
+    expression,
+    async () => {
+      try {
+        await completeExpiredBookings();
+      } catch (error) {
+        console.error('[cron] Failed to process expired rentals:', error);
+      }
+    },
+    { timezone },
+  );
+
+  console.log(`[cron] Rental completion job scheduled ("${expression}", ${timezone})`);
+}
+
+// Placeholder replaced by the demo-data seeding section below.
+async function seedDemoData() {}
+
 /* ==========================================================================
  * 16. 404 + global error handling
  * ========================================================================== */
@@ -2817,11 +2901,8 @@ async function startServer() {
   });
 }
 
-// Placeholders replaced by later feature sections.
+// Replaced by the admin bootstrap section below.
 async function ensureAdminUser() {}
-async function seedDemoData() {}
-async function completeExpiredBookings() {}
-function startCronJobs() {}
 
 process.on('SIGINT', async () => {
   await mongoClient.close();
