@@ -1073,7 +1073,339 @@ app.get(
 );
 
 /* ==========================================================================
- * 9. Health / root routes
+ * 9. Equipment management (owner / admin)
+ * ========================================================================== */
+
+const verifyOwnerOrAdmin = requireRole('owner', 'admin');
+
+function parseEquipmentPayload(body = {}, { partial = false } = {}) {
+  const errors = [];
+  const data = {};
+  const provided = (key) => body[key] !== undefined && body[key] !== null;
+
+  // --- text fields -----------------------------------------------------
+  const textRules = [
+    ['name', { min: 3, max: 120, required: true }],
+    ['description', { min: 20, max: 4000, required: true }],
+    ['location', { min: 2, max: 150, required: true }],
+    ['brand', { min: 0, max: 80, required: false }],
+    ['model', { min: 0, max: 80, required: false }],
+    ['condition', { min: 0, max: 50, required: false }],
+    ['terms', { min: 0, max: 4000, required: false }],
+  ];
+
+  textRules.forEach(([key, rule]) => {
+    if (!provided(key)) {
+      if (rule.required && !partial) errors.push(`${key} is required.`);
+      return;
+    }
+    const value = String(body[key]).trim();
+    if (rule.required && !value) errors.push(`${key} is required.`);
+    else if (value && value.length < rule.min) errors.push(`${key} must be at least ${rule.min} characters.`);
+    if (value.length > rule.max) errors.push(`${key} must be at most ${rule.max} characters.`);
+    data[key] = value;
+  });
+
+  // --- category --------------------------------------------------------
+  if (provided('category')) {
+    const category = String(body.category).trim();
+    if (!EQUIPMENT_CATEGORIES.includes(category)) {
+      errors.push(`Category must be one of: ${EQUIPMENT_CATEGORIES.join(', ')}.`);
+    } else {
+      data.category = category;
+    }
+  } else if (!partial) {
+    errors.push('category is required.');
+  }
+
+  // --- rental type -----------------------------------------------------
+  if (provided('rentalType')) {
+    const rentalType = String(body.rentalType).trim().toLowerCase();
+    if (!RENTAL_TYPES.includes(rentalType)) {
+      errors.push(`Rental type must be one of: ${RENTAL_TYPES.join(', ')}.`);
+    } else {
+      data.rentalType = rentalType;
+    }
+  } else if (!partial) {
+    errors.push('rentalType is required.');
+  }
+
+  // --- numbers ---------------------------------------------------------
+  if (provided('rentalPrice')) {
+    const rentalPrice = Number(body.rentalPrice);
+    if (!Number.isFinite(rentalPrice) || rentalPrice <= 0) errors.push('Rental price must be a positive number.');
+    else if (rentalPrice > 1000000) errors.push('Rental price is unrealistically high.');
+    else data.rentalPrice = roundMoney(rentalPrice);
+  } else if (!partial) {
+    errors.push('rentalPrice is required.');
+  }
+
+  if (provided('availableQuantity')) {
+    const quantity = Number(body.availableQuantity);
+    if (!Number.isInteger(quantity) || quantity < 0) {
+      errors.push('Available quantity must be a whole number of 0 or more.');
+    } else {
+      data.availableQuantity = quantity;
+    }
+  } else if (!partial) {
+    errors.push('availableQuantity is required.');
+  }
+
+  // --- image -----------------------------------------------------------
+  if (provided('image')) {
+    const image = String(body.image).trim();
+    if (!/^https?:\/\/.+/i.test(image)) errors.push('Equipment image must be a valid http(s) URL.');
+    data.image = image;
+  } else if (!partial) {
+    errors.push('image is required.');
+  }
+
+  if (errors.length) throw new ApiError(400, errors[0], errors);
+
+  if (!partial) {
+    if (!data.condition) data.condition = 'Good';
+    if (!data.brand) data.brand = 'Generic';
+    if (!data.model) data.model = 'Standard';
+    if (!data.terms) {
+      data.terms =
+        'The renter agrees to return the equipment in the same condition it was received. Late returns may incur additional daily charges. Any damage caused during the rental period is the responsibility of the renter.';
+    }
+  }
+
+  return data;
+}
+
+/**
+ * POST /api/equipment - owners list new equipment (pending admin approval).
+ */
+app.post(
+  '/api/equipment',
+  verifyToken,
+  verifyOwner,
+  asyncHandler(async (req, res) => {
+    const payload = parseEquipmentPayload(req.body);
+    const now = new Date();
+
+    const document = {
+      ...payload,
+      status: 'pending',
+      ownerEmail: req.user.email,
+      ownerName: req.user.name,
+      ownerPhoto: req.user.photoURL || '',
+      totalRentals: 0,
+      rating: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const result = await equipment.insertOne(document);
+    sendSuccess(
+      res,
+      presentEquipment({ ...document, _id: result.insertedId }),
+      'Equipment submitted for approval',
+      201,
+    );
+  }),
+);
+
+/**
+ * GET /api/equipment/owner/my - owner's own inventory with status stats.
+ */
+app.get(
+  '/api/equipment/owner/my',
+  verifyToken,
+  verifyOwner,
+  asyncHandler(async (req, res) => {
+    const { page, limit, skip } = parsePagination(req.query, 10);
+    const filter = { ownerEmail: req.user.email };
+    const search = String(req.query.search || '').trim();
+    const status = String(req.query.status || '').trim().toLowerCase();
+
+    if (search) {
+      const regex = buildSafeRegex(search);
+      filter.$or = [{ name: regex }, { category: regex }, { location: regex }];
+    }
+    if (['pending', 'approved', 'rejected'].includes(status)) filter.status = status;
+
+    const [items, total, statusRows] = await Promise.all([
+      equipment.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).toArray(),
+      equipment.countDocuments(filter),
+      equipment
+        .aggregate([
+          { $match: { ownerEmail: req.user.email } },
+          { $group: { _id: '$status', count: { $sum: 1 } } },
+        ])
+        .toArray(),
+    ]);
+
+    const stats = { total: 0, pending: 0, approved: 0, rejected: 0 };
+    statusRows.forEach((row) => {
+      stats[row._id] = row.count;
+      stats.total += row.count;
+    });
+
+    res.json({
+      success: true,
+      message: 'Your equipment loaded',
+      data: items.map(presentEquipment),
+      pagination: paginationMeta(page, limit, total),
+      stats,
+    });
+  }),
+);
+
+/**
+ * PATCH /api/equipment/:id - owner (own item) or admin.
+ */
+app.patch(
+  '/api/equipment/:id',
+  verifyToken,
+  verifyOwnerOrAdmin,
+  asyncHandler(async (req, res) => {
+    const equipmentId = toObjectId(req.params.id);
+    if (!equipmentId) throw new ApiError(400, 'Invalid equipment id.');
+
+    const item = await equipment.findOne({ _id: equipmentId });
+    if (!item) throw new ApiError(404, 'Equipment not found.');
+
+    if (normalizeRole(req.user.role) === 'owner' && item.ownerEmail !== req.user.email) {
+      throw new ApiError(403, 'You can only update your own equipment.');
+    }
+
+    const updates = parseEquipmentPayload(req.body, { partial: true });
+    if (!Object.keys(updates).length) throw new ApiError(400, 'No valid fields were provided.');
+    updates.updatedAt = new Date();
+
+    const updated = await equipment.findOneAndUpdate(
+      { _id: equipmentId },
+      { $set: updates },
+      { returnDocument: 'after' },
+    );
+
+    sendSuccess(res, presentEquipment(updated), 'Equipment updated successfully');
+  }),
+);
+
+/**
+ * DELETE /api/equipment/:id - owner (own item) or admin.
+ * Items with live paid rentals cannot be deleted.
+ */
+app.delete(
+  '/api/equipment/:id',
+  verifyToken,
+  verifyOwnerOrAdmin,
+  asyncHandler(async (req, res) => {
+    const equipmentId = toObjectId(req.params.id);
+    if (!equipmentId) throw new ApiError(400, 'Invalid equipment id.');
+
+    const item = await equipment.findOne({ _id: equipmentId });
+    if (!item) throw new ApiError(404, 'Equipment not found.');
+
+    if (normalizeRole(req.user.role) === 'owner' && item.ownerEmail !== req.user.email) {
+      throw new ApiError(403, 'You can only delete your own equipment.');
+    }
+
+    const activeRentals = await bookings.countDocuments({
+      equipmentId: equipmentId.toString(),
+      paymentStatus: 'paid',
+      bookingStatus: { $in: ['pending', 'confirmed'] },
+    });
+    if (activeRentals > 0) {
+      throw new ApiError(409, 'This equipment has active paid rentals and cannot be deleted yet.');
+    }
+
+    await Promise.all([
+      equipment.deleteOne({ _id: equipmentId }),
+      favorites.deleteMany({ equipmentId: equipmentId.toString() }),
+    ]);
+
+    sendSuccess(res, { deletedId: equipmentId.toString() }, 'Equipment deleted successfully');
+  }),
+);
+
+/**
+ * PATCH /api/equipment/:id/status - admin approval workflow (pending/approved/rejected).
+ */
+app.patch(
+  '/api/equipment/:id/status',
+  verifyToken,
+  verifyAdmin,
+  asyncHandler(async (req, res) => {
+    const equipmentId = toObjectId(req.params.id);
+    if (!equipmentId) throw new ApiError(400, 'Invalid equipment id.');
+
+    const status = String(req.body?.status || '').toLowerCase();
+    if (!['pending', 'approved', 'rejected'].includes(status)) {
+      throw new ApiError(400, 'Status must be pending, approved or rejected.');
+    }
+
+    const updated = await equipment.findOneAndUpdate(
+      { _id: equipmentId },
+      {
+        $set: {
+          status,
+          updatedAt: new Date(),
+          reviewedBy: req.user.email,
+          reviewedAt: new Date(),
+        },
+      },
+      { returnDocument: 'after' },
+    );
+    if (!updated) throw new ApiError(404, 'Equipment not found.');
+
+    sendSuccess(res, presentEquipment(updated), `Equipment ${status}.`);
+  }),
+);
+
+/**
+ * GET /api/equipment/admin/all - admin view of every equipment item.
+ */
+app.get(
+  '/api/equipment/admin/all',
+  verifyToken,
+  verifyAdmin,
+  asyncHandler(async (req, res) => {
+    const { page, limit, skip } = parsePagination(req.query, 10);
+    const filter = {};
+    const search = String(req.query.search || '').trim();
+    const status = String(req.query.status || '').trim().toLowerCase();
+
+    if (search) {
+      const regex = buildSafeRegex(search);
+      filter.$or = [
+        { name: regex },
+        { ownerEmail: regex },
+        { ownerName: regex },
+        { category: regex },
+        { location: regex },
+      ];
+    }
+    if (['pending', 'approved', 'rejected'].includes(status)) filter.status = status;
+
+    const [items, total, statusRows] = await Promise.all([
+      equipment.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).toArray(),
+      equipment.countDocuments(filter),
+      equipment.aggregate([{ $group: { _id: '$status', count: { $sum: 1 } } }]).toArray(),
+    ]);
+
+    const stats = { total: 0, pending: 0, approved: 0, rejected: 0 };
+    statusRows.forEach((row) => {
+      stats[row._id] = row.count;
+      stats.total += row.count;
+    });
+
+    res.json({
+      success: true,
+      message: 'All equipment loaded',
+      data: items.map(presentEquipment),
+      pagination: paginationMeta(page, limit, total),
+      stats,
+    });
+  }),
+);
+
+/* ==========================================================================
+ * 10. Health / root routes
  * ========================================================================== */
 
 app.get('/', (req, res) => {
@@ -1100,7 +1432,7 @@ app.get(
 );
 
 /* ==========================================================================
- * 10. 404 + global error handling
+ * 11. 404 + global error handling
  * ========================================================================== */
 
 app.use((req, res) => {
@@ -1124,7 +1456,7 @@ app.use((error, req, res, next) => {
 });
 
 /* ==========================================================================
- * 11. Bootstrap
+ * 12. Bootstrap
  * ========================================================================== */
 
 async function startServer() {
