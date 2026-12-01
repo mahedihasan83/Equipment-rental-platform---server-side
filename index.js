@@ -2767,6 +2767,10 @@ app.get(
   }),
 );
 
+/* ==========================================================================
+ * Scheduled rental completion
+ * ========================================================================== */
+
 /**
  * Cron task: rentals whose end date has passed are closed automatically.
  * - Paid bookings become "completed" (and increment the equipment rental count).
@@ -2848,8 +2852,472 @@ function startCronJobs() {
   console.log(`[cron] Rental completion job scheduled ("${expression}", ${timezone})`);
 }
 
-// Placeholder replaced by the demo-data seeding section below.
-async function seedDemoData() {}
+/* ==========================================================================
+ * Demo data seeding
+ * ========================================================================== */
+
+const DEMO_OWNER = {
+  email: 'owner@equipmentrental.com',
+  name: 'Demo Owner',
+  password: 'Owner@123',
+  photoURL: 'https://i.pravatar.cc/200?img=12',
+};
+
+const DEMO_CUSTOMER = {
+  email: 'customer@equipmentrental.com',
+  name: 'Demo Customer',
+  password: 'Customer@123',
+  photoURL: 'https://i.pravatar.cc/200?img=32',
+};
+
+const DEMO_EQUIPMENT = [
+  {
+    name: 'CAT 320 Hydraulic Excavator',
+    description:
+      'A 20-ton hydraulic excavator with GPS grade control, ideal for trenching, demolition and large site preparation. Delivered with a certified operator on request.',
+    category: 'Construction Equipment',
+    location: 'Austin, TX',
+    rentalPrice: 350,
+    rentalType: 'daily',
+    availableQuantity: 3,
+    condition: 'Excellent',
+    brand: 'Caterpillar',
+    model: '320',
+    image:
+      'https://images.unsplash.com/photo-1504307651254-35680f356dfd?auto=format&fit=crop&w=1200&q=80',
+    rating: 4.9,
+    totalRentals: 28,
+  },
+  {
+    name: 'Bosch GBH 2-28 Rotary Hammer',
+    description:
+      'Professional SDS-plus rotary hammer with three operating modes, vibration control and a complete set of drill bits for concrete and masonry work.',
+    category: 'Construction Equipment',
+    location: 'Dallas, TX',
+    rentalPrice: 45,
+    rentalType: 'daily',
+    availableQuantity: 6,
+    condition: 'Good',
+    brand: 'Bosch',
+    model: 'GBH 2-28',
+    image:
+      'https://images.unsplash.com/photo-1572981779307-38b8cabb2407?auto=format&fit=crop&w=1200&q=80',
+    rating: 4.7,
+    totalRentals: 41,
+  },
+  {
+    name: 'Bobcat S770 Skid Steer Loader',
+    description:
+      'Turbocharged skid steer loader with 92 HP, high-flow hydraulics and a bucket attachment. Perfect for grading, lifting and moving material around tight sites.',
+    category: 'Construction Equipment',
+    location: 'Houston, TX',
+    rentalPrice: 1650,
+    rentalType: 'weekly',
+    availableQuantity: 2,
+    condition: 'Excellent',
+    brand: 'Bobcat',
+    model: 'S770',
+    image:
+      'https://images.unsplash.com/photo-1581094794329-c8112a89af12?auto=format&fit=crop&w=1200&q=80',
+    rating: 4.8,
+    totalRentals: 16,
+  },
+  {
+    name: 'Sony A7 III Mirrorless Camera Kit',
+    description:
+      'Full-frame 24MP mirrorless camera with a 28-70mm lens, two batteries, a 128GB card and a hard case. Ideal for events, portraits and commercial shoots.',
+    category: 'Photography Equipment',
+    location: 'Austin, TX',
+    rentalPrice: 85,
+    rentalType: 'daily',
+    availableQuantity: 4,
+    condition: 'Like New',
+    brand: 'Sony',
+    model: 'A7 III',
+    image:
+      'https://images.unsplash.com/photo-1516035069371-29a1b244cc32?auto=format&fit=crop&w=1200&q=80',
+    rating: 5,
+    totalRentals: 63,
+  },
+  {
+    name: 'DJI Mavic 3 Pro Drone',
+    description:
+      'Triple-camera flagship drone with 4K/120fps video, 43 minutes of flight time and a rugged carry case. Includes extra batteries and propellers.',
+    category: 'Photography Equipment',
+    location: 'San Antonio, TX',
+    rentalPrice: 550,
+    rentalType: 'weekly',
+    availableQuantity: 2,
+    condition: 'Excellent',
+    brand: 'DJI',
+    model: 'Mavic 3 Pro',
+    image:
+      'https://images.unsplash.com/photo-1473968512647-3e447244af8f?auto=format&fit=crop&w=1200&q=80',
+    rating: 4.9,
+    totalRentals: 22,
+  },
+  {
+    name: 'Canon EF 70-200mm f/2.8 Lens',
+    description:
+      'Professional telephoto zoom lens with image stabilisation, weather sealing and silent autofocus. Perfect for portraits, sports and wedding photography.',
+    category: 'Photography Equipment',
+    location: 'Dallas, TX',
+    rentalPrice: 55,
+    rentalType: 'daily',
+    availableQuantity: 5,
+    condition: 'Excellent',
+    brand: 'Canon',
+    model: 'EF 70-200mm',
+    image:
+      'https://images.unsplash.com/photo-1617005082133-548c4dd27f35?auto=format&fit=crop&w=1200&q=80',
+    rating: 4.8,
+    totalRentals: 37,
+  },
+  {
+    name: 'Ford F-250 Super Duty Pickup',
+    description:
+      'Crew cab 4x4 pickup with a 6.7L diesel engine, tow package and bed liner. Great for hauling equipment, trailers and crew between job sites.',
+    category: 'Vehicles & Transportation',
+    location: 'Austin, TX',
+    rentalPrice: 120,
+    rentalType: 'daily',
+    availableQuantity: 2,
+    condition: 'Good',
+    brand: 'Ford',
+    model: 'F-250',
+    image:
+      'https://images.unsplash.com/photo-1519003722824-194d4455a60c?auto=format&fit=crop&w=1200&q=80',
+    rating: 4.7,
+    totalRentals: 31,
+  },
+  {
+    name: 'John Deere 5075E Utility Tractor',
+    description:
+      '75 HP utility tractor with a front-end loader, 4WD and three-point hitch. Suitable for ploughing, hauling and general field maintenance.',
+    category: 'Agriculture Equipment',
+    location: 'Round Rock, TX',
+    rentalPrice: 5200,
+    rentalType: 'monthly',
+    availableQuantity: 1,
+    condition: 'Excellent',
+    brand: 'John Deere',
+    model: '5075E',
+    image:
+      'https://images.unsplash.com/photo-1500937386664-56d1dfef3854?auto=format&fit=crop&w=1200&q=80',
+    rating: 4.9,
+    totalRentals: 9,
+  },
+  {
+    name: 'Stihl MS 271 Farm Boss Chainsaw',
+    description:
+      'Professional 50cc chainsaw with a 20-inch bar, anti-vibration system and safety chain. Includes chaps, a helmet and two spare chains.',
+    category: 'Agriculture Equipment',
+    location: 'Georgetown, TX',
+    rentalPrice: 60,
+    rentalType: 'daily',
+    availableQuantity: 4,
+    condition: 'Good',
+    brand: 'Stihl',
+    model: 'MS 271',
+    image:
+      'https://images.unsplash.com/photo-1504148455328-c376907d081c?auto=format&fit=crop&w=1200&q=80',
+    rating: 4.6,
+    totalRentals: 18,
+  },
+  {
+    name: 'Yamaha EF2000iS Inverter Generator',
+    description:
+      'Quiet 2000W inverter generator delivering clean power for events, camping and sensitive electronics. Fuel-efficient, lightweight and easy to transport.',
+    category: 'Electronics',
+    location: 'Austin, TX',
+    rentalPrice: 220,
+    rentalType: 'weekly',
+    availableQuantity: 3,
+    condition: 'Excellent',
+    brand: 'Yamaha',
+    model: 'EF2000iS',
+    image:
+      'https://images.unsplash.com/photo-1581092160562-40aa08e78837?auto=format&fit=crop&w=1200&q=80',
+    rating: 4.8,
+    totalRentals: 26,
+  },
+  {
+    name: 'JBL SRX828SP PA System',
+    description:
+      'Dual 18-inch powered subwoofer with two 12-inch tops, stands, a mixer and all cables. Perfect for weddings, parties and corporate events.',
+    category: 'Event Equipment',
+    location: 'Dallas, TX',
+    rentalPrice: 150,
+    rentalType: 'daily',
+    availableQuantity: 2,
+    condition: 'Excellent',
+    brand: 'JBL',
+    model: 'SRX828SP',
+    image:
+      'https://images.unsplash.com/photo-1493225457124-a3eb161ffa5f?auto=format&fit=crop&w=1200&q=80',
+    rating: 4.9,
+    totalRentals: 34,
+  },
+  {
+    name: '20ft Mobile Stage Trailer',
+    description:
+      'Hydraulic mobile stage with canopy, LED lighting and an accessible ramp. Includes delivery within 30 miles and a professional setup crew.',
+    category: 'Event Equipment',
+    location: 'Houston, TX',
+    rentalPrice: 400,
+    rentalType: 'daily',
+    availableQuantity: 1,
+    condition: 'Good',
+    brand: 'Stageline',
+    model: 'SL-20',
+    image:
+      'https://images.unsplash.com/photo-1470229722913-7c0e2dbbafd3?auto=format&fit=crop&w=1200&q=80',
+    rating: 4.8,
+    totalRentals: 12,
+  },
+];
+
+const DEMO_REVIEWS = [
+  {
+    name: 'Emily Carter',
+    customerEmail: 'emily.carter@example.com',
+    photoURL: 'https://i.pravatar.cc/150?img=47',
+    rating: 5,
+    comment:
+      'Booked a camera kit for a weekend wedding and everything arrived spotless. The owner even included spare batteries. Will absolutely rent again.',
+    equipmentName: 'Sony A7 III Mirrorless Camera Kit',
+  },
+  {
+    name: 'Marcus Lee',
+    customerEmail: 'marcus.lee@example.com',
+    photoURL: 'https://i.pravatar.cc/150?img=13',
+    rating: 5,
+    comment:
+      'The excavator was delivered exactly on time and the checkout process took less than two minutes. Transparent pricing and no surprises.',
+    equipmentName: 'CAT 320 Hydraulic Excavator',
+  },
+  {
+    name: 'Sofia Ramirez',
+    customerEmail: 'sofia.ramirez@example.com',
+    photoURL: 'https://i.pravatar.cc/150?img=45',
+    rating: 4,
+    comment:
+      'Flexible weekly pricing saved us a fortune on a month-long landscaping project. Support answered every question quickly.',
+    equipmentName: 'Bobcat S770 Skid Steer Loader',
+  },
+  {
+    name: 'Daniel Kim',
+    customerEmail: 'daniel.kim@example.com',
+    photoURL: 'https://i.pravatar.cc/150?img=11',
+    rating: 5,
+    comment:
+      'Secure Stripe payment, instant booking confirmation and a verified owner. This is how equipment rental should work.',
+    equipmentName: 'DJI Mavic 3 Pro Drone',
+  },
+  {
+    name: 'Aisha Patel',
+    customerEmail: 'aisha.patel@example.com',
+    photoURL: 'https://i.pravatar.cc/150?img=44',
+    rating: 5,
+    comment:
+      'Rented a PA system for our community event. The owner walked us through the setup and the sound was incredible. Highly recommended.',
+    equipmentName: 'JBL SRX828SP PA System',
+  },
+  {
+    name: 'Tom Becker',
+    customerEmail: 'tom.becker@example.com',
+    photoURL: 'https://i.pravatar.cc/150?img=53',
+    rating: 4,
+    comment:
+      'Great selection of event gear and fair deposit terms. The stage trailer turned our outdoor fundraiser into a proper production.',
+    equipmentName: '20ft Mobile Stage Trailer',
+  },
+];
+
+async function ensureDemoUser(demoUser, role, now) {
+  const existing = await users.findOne({ email: demoUser.email });
+  const password = await bcrypt.hash(demoUser.password, 10);
+
+  if (existing) {
+    await users.updateOne(
+      { _id: existing._id },
+      {
+        $set: {
+          name: demoUser.name,
+          role,
+          photoURL: demoUser.photoURL,
+          password,
+          provider: 'credentials',
+          status: 'active',
+          updatedAt: now,
+        },
+      },
+    );
+    return existing;
+  }
+
+  const document = {
+    name: demoUser.name,
+    email: demoUser.email,
+    password,
+    photoURL: demoUser.photoURL,
+    role,
+    phone: '',
+    address: '',
+    provider: 'credentials',
+    status: 'active',
+    createdAt: now,
+    updatedAt: now,
+  };
+  const result = await users.insertOne(document);
+  return { ...document, _id: result.insertedId };
+}
+
+async function seedDemoData({ force = false } = {}) {
+  try {
+    if (force) {
+      await Promise.all([
+        equipment.deleteMany({ seeded: true }),
+        bookings.deleteMany({ seeded: true }),
+        payments.deleteMany({ seeded: true }),
+        reviews.deleteMany({ seeded: true }),
+      ]);
+      console.log('[seed] Previous demo content removed');
+    }
+
+    const now = new Date();
+    await Promise.all([
+      ensureDemoUser(DEMO_OWNER, 'owner', now),
+      ensureDemoUser(DEMO_CUSTOMER, 'customer', now),
+    ]);
+
+    let equipmentCount = await equipment.countDocuments({});
+    if (force || equipmentCount === 0) {
+      const documents = DEMO_EQUIPMENT.map((item, index) => ({
+        ...item,
+        status: 'approved',
+        ownerEmail: DEMO_OWNER.email,
+        ownerName: DEMO_OWNER.name,
+        ownerPhoto: DEMO_OWNER.photoURL,
+        terms:
+          'The renter agrees to return the equipment in the same condition it was received. Late returns may incur additional daily charges. Any damage caused during the rental period is the responsibility of the renter.',
+        seeded: true,
+        createdAt: new Date(now.getTime() - index * 2 * DAY_MS),
+        updatedAt: now,
+      }));
+      await equipment.insertMany(documents);
+      equipmentCount = documents.length;
+      console.log(`[seed] Inserted ${documents.length} demo equipment items`);
+    }
+
+    const reviewCount = await reviews.countDocuments({});
+    if (force || reviewCount === 0) {
+      const documents = DEMO_REVIEWS.map((review, index) => ({
+        ...review,
+        seeded: true,
+        createdAt: new Date(now.getTime() - (index + 1) * 3 * DAY_MS),
+      }));
+      await reviews.insertMany(documents);
+      console.log(`[seed] Inserted ${documents.length} demo reviews`);
+    }
+
+    const bookingCount = await bookings.countDocuments({});
+    if (force || bookingCount === 0) {
+      const items = await equipment.find({ status: 'approved' }).sort({ createdAt: -1 }).limit(11).toArray();
+      const first = items[0];
+      const second = items[1] || items[0];
+      const third = items[2] || items[0];
+
+      if (first) {
+        const plan = [
+          { item: first, status: 'completed', paymentStatus: 'paid', startOffset: -95, endOffset: -92, quantity: 1 },
+          { item: second, status: 'completed', paymentStatus: 'paid', startOffset: -40, endOffset: -36, quantity: 1 },
+          { item: third, status: 'confirmed', paymentStatus: 'paid', startOffset: 6, endOffset: 9, quantity: 2 },
+          { item: first, status: 'pending', paymentStatus: 'pending', startOffset: 15, endOffset: 18, quantity: 1 },
+        ];
+
+        const bookingDocuments = plan.map((entry, index) => {
+          const startDate = new Date(now.getTime() + entry.startOffset * DAY_MS);
+          const endDate = new Date(now.getTime() + entry.endOffset * DAY_MS);
+          const { units, days, label } = calculateRentalUnits(
+            startDate,
+            endDate,
+            entry.item.rentalType,
+          );
+          const createdAt = new Date(now.getTime() + (entry.startOffset - 1) * DAY_MS);
+          return {
+            equipmentId: entry.item._id.toString(),
+            equipmentName: entry.item.name,
+            equipmentImage: entry.item.image,
+            equipmentCategory: entry.item.category,
+            ownerEmail: entry.item.ownerEmail,
+            ownerName: entry.item.ownerName,
+            ownerPhoto: entry.item.ownerPhoto,
+            customerEmail: DEMO_CUSTOMER.email,
+            customerName: DEMO_CUSTOMER.name,
+            customerPhoto: DEMO_CUSTOMER.photoURL,
+            startDate,
+            endDate,
+            rentalType: entry.item.rentalType,
+            unitPrice: entry.item.rentalPrice,
+            quantity: entry.quantity,
+            durationUnits: units,
+            rentalDays: days,
+            durationLabel: label,
+            contactNumber: '+1 512 555 0142',
+            deliveryAddress: '500 Congress Ave, Austin, TX 78701',
+            notes: index === 2 ? 'Please deliver after 9am.' : '',
+            totalAmount: roundMoney(entry.item.rentalPrice * units * entry.quantity),
+            paymentStatus: entry.paymentStatus,
+            bookingStatus: entry.status,
+            transactionId: entry.paymentStatus === 'paid' ? `seed_txn_${index + 1}` : null,
+            paidAt: entry.paymentStatus === 'paid' ? createdAt : null,
+            completedAt: entry.status === 'completed' ? endDate : null,
+            seeded: true,
+            createdAt,
+            updatedAt: createdAt,
+          };
+        });
+
+        const result = await bookings.insertMany(bookingDocuments);
+        const paymentDocuments = bookingDocuments
+          .map((booking, index) => ({ booking, id: result.insertedIds[index] }))
+          .filter(({ booking }) => booking.paymentStatus === 'paid')
+          .map(({ booking, id }, index) => ({
+            bookingId: id.toString(),
+            equipmentId: booking.equipmentId,
+            equipmentName: booking.equipmentName,
+            customerEmail: booking.customerEmail,
+            customerName: booking.customerName,
+            ownerEmail: booking.ownerEmail,
+            ownerName: booking.ownerName,
+            amount: booking.totalAmount,
+            currency: 'USD',
+            paymentStatus: 'paid',
+            provider: 'demo',
+            stripeSessionId: `seed_cs_${id.toString()}`,
+            transactionId: `seed_pi_${index + 1}`,
+            paidAt: booking.paidAt,
+            seeded: true,
+            createdAt: booking.createdAt,
+            updatedAt: booking.createdAt,
+          }));
+
+        if (paymentDocuments.length) await payments.insertMany(paymentDocuments);
+        console.log(
+          `[seed] Inserted ${bookingDocuments.length} demo bookings and ${paymentDocuments.length} payments`,
+        );
+      }
+    }
+
+    console.log(
+      `[seed] Demo accounts ready: ${DEMO_OWNER.email} (owner), ${DEMO_CUSTOMER.email} (customer)`,
+    );
+  } catch (error) {
+    console.error('[seed] Demo seeding failed:', error.message);
+    if (process.argv.includes('--seed')) throw error;
+  }
+}
 
 /* ==========================================================================
  * 16. 404 + global error handling
@@ -2881,6 +3349,7 @@ app.use((error, req, res, next) => {
 
 async function startServer() {
   await connectDatabase();
+  await ensureAdminUser();
 
   if (process.argv.includes('--seed')) {
     await seedDemoData({ force: true });
@@ -2889,7 +3358,6 @@ async function startServer() {
     return;
   }
 
-  await ensureAdminUser();
   if (SEED_DEMO_DATA) await seedDemoData();
   await completeExpiredBookings();
   startCronJobs();
@@ -2901,8 +3369,40 @@ async function startServer() {
   });
 }
 
-// Replaced by the admin bootstrap section below.
-async function ensureAdminUser() {}
+/**
+ * Creates (or refreshes) the environment-defined administrator account so the
+ * submitted admin credentials always work, even after a database reset.
+ */
+async function ensureAdminUser() {
+  try {
+    const now = new Date();
+    const password = await bcrypt.hash(ADMIN_PASSWORD, 10);
+    const existing = await users.findOne({ email: ADMIN_EMAIL });
+    const baseDocument = {
+      name: ADMIN_NAME,
+      email: ADMIN_EMAIL,
+      password,
+      photoURL: `${DEFAULT_AVATAR}${encodeURIComponent(ADMIN_NAME.replace(/\s+/g, '+'))}`,
+      role: 'admin',
+      phone: '',
+      address: '',
+      provider: 'credentials',
+      status: 'active',
+      updatedAt: now,
+    };
+
+    if (!existing) {
+      await users.insertOne({ ...baseDocument, createdAt: now });
+      console.log(`[seed] Admin account created: ${ADMIN_EMAIL}`);
+      return;
+    }
+
+    await users.updateOne({ _id: existing._id }, { $set: baseDocument });
+    console.log(`[seed] Admin account ready: ${ADMIN_EMAIL}`);
+  } catch (error) {
+    console.error('[seed] Failed to ensure the admin account:', error.message);
+  }
+}
 
 process.on('SIGINT', async () => {
   await mongoClient.close();
