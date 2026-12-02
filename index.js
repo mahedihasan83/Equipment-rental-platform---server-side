@@ -511,9 +511,18 @@ app.post(
     const errors = validateRegistration({ name, email, password });
     if (errors.length) throw new ApiError(400, errors[0], errors);
 
+    // Owners may self-register so they can list equipment; admin is never
+    // granted through public sign-up.
+    const requestedRole = req.body?.role === 'owner' ? 'owner' : 'customer';
+
     const normalizedEmail = String(email).trim().toLowerCase();
     const existing = await users.findOne({ email: normalizedEmail });
     if (existing) throw new ApiError(409, 'An account with this email already exists. Please sign in.');
+
+    const normalizedPhoto = String(photoURL || '').trim();
+    if (normalizedPhoto && !/^https?:\/\//i.test(normalizedPhoto)) {
+      throw new ApiError(400, 'Profile image must be a valid http(s) URL.');
+    }
 
     const now = new Date();
     const document = {
@@ -521,9 +530,9 @@ app.post(
       email: normalizedEmail,
       password: await bcrypt.hash(String(password), 10),
       photoURL:
-        (photoURL || '').trim() ||
+        normalizedPhoto ||
         `${DEFAULT_AVATAR}${encodeURIComponent(String(name).trim().replace(/\s+/g, '+'))}`,
-      role: 'customer',
+      role: requestedRole,
       phone: '',
       address: '',
       provider: 'credentials',
@@ -1327,7 +1336,7 @@ app.delete(
       paymentStatus: 'paid',
       bookingStatus: { $in: ['pending', 'confirmed', 'ongoing'] },
     });
-    if (activeRentals > 0) {
+    if (normalizeRole(req.user.role) === 'owner' && activeRentals > 0) {
       throw new ApiError(409, 'This equipment has active paid rentals and cannot be deleted yet.');
     }
 
