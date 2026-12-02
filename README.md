@@ -365,7 +365,7 @@ Password errors return HTTP 400 with a descriptive message such as
 | `rentalType` | `daily` / `weekly` / `monthly` | Rental pricing model |
 | `minPrice` / `maxPrice` | `50` / `500` | Rental price range |
 | `available` | `true` | Only items with stock |
-| `sort` | `price_asc`, `price_desc`, `newest`, `oldest`, `name_asc`, `name_desc` | Sorting |
+| `sort` | `price_asc`, `price_desc`, `newest`, `oldest`, `name_asc`, `name_desc`, `rating` | Sorting (hyphenated aliases such as `price-asc` are accepted) |
 | `page` / `limit` | `1` / `9` | Pagination (limit capped at 100) |
 
 **Create equipment body**
@@ -405,7 +405,7 @@ Password errors return HTTP 400 with a descriptive message such as
 | GET | `/api/bookings/owner` | Owner | Rentals for own equipment + customer details |
 | GET | `/api/bookings` | Admin | All rentals with filters |
 | GET | `/api/bookings/:id` | Participant / Admin | Single booking |
-| PATCH | `/api/bookings/:id/status` | Owner / Admin | `pending`, `confirmed`, `completed`, `cancelled` |
+| PATCH | `/api/bookings/:id/status` | Owner / Admin | `pending`, `confirmed`, `ongoing`, `completed`, `cancelled` |
 
 **Create booking body**
 
@@ -426,8 +426,9 @@ The server:
 1. Validates dates, quantity, contact number and address.
 2. Rejects bookings for unapproved equipment or the owner's own equipment.
 3. Subtracts quantities already reserved by **paid overlapping bookings** from `availableQuantity`.
-4. Calculates `totalAmount = rentalPrice × units × quantity`, where units are days, 7-day blocks or
-   30-day blocks depending on `rentalType`.
+4. Calculates `subtotal = rentalPrice × units × quantity`, where units are days, 7-day blocks or
+   30-day blocks depending on `rentalType`, then adds the platform service fee
+   (`serviceFee = subtotal × 6%`) and stores `totalAmount = subtotal + serviceFee`.
 5. Stores `paymentStatus: "pending"` and `bookingStatus: "pending"`.
 
 ### Payments (Stripe)
@@ -490,8 +491,8 @@ The webhook performs the same idempotent finalization if the browser never retur
     },
     "users": { "total": 3, "byRole": { "customer": 1, "owner": 1, "admin": 1 } },
     "equipment": { "total": 12, "byStatus": { "pending": 0, "approved": 12, "rejected": 0 } },
-    "bookings": { "total": 4, "byStatus": { "pending": 1, "confirmed": 1, "completed": 2, "cancelled": 0 } },
-    "monthly": [{ "month": "2026-01", "label": "Jan", "bookings": 0, "revenue": 0, "users": 0 }],
+    "bookings": { "total": 4, "byStatus": { "pending": 1, "confirmed": 1, "ongoing": 0, "completed": 2, "cancelled": 0 } },
+    "monthly": [{ "month": "2026-07", "label": "Jul", "bookings": 0, "revenue": 0, "users": 0 }],
     "categories": [{ "category": "Construction Equipment", "total": 3, "approved": 3 }],
     "topEquipment": [{ "equipmentId": "...", "name": "...", "rentals": 2, "revenue": 2430 }],
     "recentBookings": []
@@ -499,8 +500,8 @@ The webhook performs the same idempotent finalization if the browser never retur
 }
 ```
 
-`monthly` always contains **12 zero-filled points**, ready for Recharts/Chart.js. Owner analytics
-returns both `monthly` and `monthlyEarnings`.
+`monthly` always contains **6 zero-filled points** (the last six months), ready for Recharts/Chart.js.
+Owner analytics returns both `monthly` and `monthlyEarnings`.
 
 </details>
 
