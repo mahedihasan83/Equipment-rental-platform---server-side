@@ -886,6 +886,8 @@ const EQUIPMENT_SORT_OPTIONS = {
   oldest: { createdAt: 1 },
   name_asc: { name: 1 },
   name_desc: { name: -1 },
+  rating: { rating: -1, createdAt: -1 },
+  rating_desc: { rating: -1, createdAt: -1 },
 };
 
 const resolveEquipmentSort = (sort) => {
@@ -2684,7 +2686,8 @@ app.get(
 
 const presentReview = (document) => {
   if (!document) return null;
-  return sanitizeDocument(document);
+  const { customerEmail, ...review } = sanitizeDocument(document);
+  return review;
 };
 
 /**
@@ -3367,6 +3370,13 @@ app.use((req, res) => {
 
 // eslint-disable-next-line no-unused-vars
 app.use((error, req, res, next) => {
+  if (error?.code === 11000) {
+    return res.status(409).json({
+      success: false,
+      message: 'A record with these details already exists.',
+    });
+  }
+
   const status = error.status || error.statusCode || 500;
   if (status >= 500) {
     console.error('[error]', error);
