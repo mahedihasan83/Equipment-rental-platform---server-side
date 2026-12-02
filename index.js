@@ -91,7 +91,7 @@ const EQUIPMENT_CATEGORIES = [
 
 const RENTAL_TYPES = ['daily', 'weekly', 'monthly'];
 const USER_ROLES = ['customer', 'owner', 'admin'];
-const BOOKING_STATUSES = ['pending', 'confirmed', 'completed', 'cancelled'];
+const BOOKING_STATUSES = ['pending', 'confirmed', 'ongoing', 'completed', 'cancelled'];
 const PAYMENT_STATUSES = ['pending', 'paid', 'failed', 'refunded'];
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -263,7 +263,7 @@ async function getReservedQuantity(equipmentId, startDate, endDate, excludeBooki
   const filter = {
     equipmentId: equipmentId.toString(),
     paymentStatus: 'paid',
-    bookingStatus: { $in: ['pending', 'confirmed'] },
+    bookingStatus: { $in: ['pending', 'confirmed', 'ongoing'] },
     startDate: { $lte: endDate },
     endDate: { $gte: startDate },
   };
@@ -1322,7 +1322,7 @@ app.delete(
     const activeRentals = await bookings.countDocuments({
       equipmentId: equipmentId.toString(),
       paymentStatus: 'paid',
-      bookingStatus: { $in: ['pending', 'confirmed'] },
+      bookingStatus: { $in: ['pending', 'confirmed', 'ongoing'] },
     });
     if (activeRentals > 0) {
       throw new ApiError(409, 'This equipment has active paid rentals and cannot be deleted yet.');
@@ -1544,7 +1544,7 @@ async function getBookingStatusStats(filter = {}) {
     .aggregate([{ $match: filter }, { $group: { _id: '$bookingStatus', count: { $sum: 1 } } }])
     .toArray();
 
-  const stats = { total: 0, pending: 0, confirmed: 0, completed: 0, cancelled: 0 };
+  const stats = { total: 0, pending: 0, confirmed: 0, ongoing: 0, completed: 0, cancelled: 0 };
   rows.forEach((row) => {
     stats[row._id] = row.count;
     stats.total += row.count;
@@ -2365,7 +2365,7 @@ app.get(
 
 function buildMonthlyMap() {
   const map = new Map();
-  buildMonthBuckets(12).forEach((bucket) => {
+  buildMonthBuckets(6).forEach((bucket) => {
     map.set(bucket.key, { month: bucket.key, label: bucket.label, year: bucket.year, bookings: 0, revenue: 0, users: 0 });
   });
   return map;
@@ -2381,7 +2381,7 @@ app.get(
   asyncHandler(async (req, res) => {
     const now = new Date();
     const startOfMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
-    const since = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 11, 1));
+    const since = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 5, 1));
 
     const [totalUsers, userRoleRows, totalEquipment, equipmentStatusRows, totalBookings, bookingStats, paymentStats, newUsersThisMonth] =
       await Promise.all([
@@ -2494,7 +2494,7 @@ app.get(
         pendingApprovals: equipmentByStatus.pending,
         completedRentals: bookingStats.completed,
         totalRevenue: paymentStats.totalRevenue,
-        activeRentals: bookingStats.confirmed,
+        activeRentals: bookingStats.confirmed + bookingStats.ongoing,
       },
       users: { total: totalUsers, byRole: usersByRole },
       equipment: { total: totalEquipment, byStatus: equipmentByStatus },
@@ -2529,7 +2529,7 @@ app.get(
     const ownerEmail = req.user.email;
     const now = new Date();
     const startOfMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
-    const since = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 11, 1));
+    const since = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 5, 1));
     const ownerFilter = { ownerEmail };
 
     const [totalEquipment, equipmentStatusRows, totalBookings, bookingStats, paymentStats, thisMonthEarningsRows] =
@@ -2618,7 +2618,7 @@ app.get(
         approvedEquipment: equipmentByStatus.approved,
         pendingApprovals: equipmentByStatus.pending,
         totalBookings,
-        activeRentals: bookingStats.confirmed,
+        activeRentals: bookingStats.confirmed + bookingStats.ongoing,
         pendingRequests: bookingStats.pending,
         completedRentals: bookingStats.completed,
         cancelledRentals: bookingStats.cancelled,
@@ -2783,7 +2783,7 @@ async function completeExpiredBookings() {
   const now = new Date();
   const expired = await bookings
     .find({
-      bookingStatus: { $in: ['pending', 'confirmed'] },
+      bookingStatus: { $in: ['pending', 'confirmed', 'ongoing'] },
       endDate: { $lt: cutoff },
     })
     .toArray();
@@ -2794,7 +2794,7 @@ async function completeExpiredBookings() {
   for (const booking of expired) {
     if (booking.paymentStatus === 'paid') {
       const result = await bookings.updateOne(
-        { _id: booking._id, bookingStatus: { $in: ['pending', 'confirmed'] } },
+        { _id: booking._id, bookingStatus: { $in: ['pending', 'confirmed', 'ongoing'] } },
         { $set: { bookingStatus: 'completed', completedAt: now, updatedAt: now } },
       );
 
@@ -2808,7 +2808,7 @@ async function completeExpiredBookings() {
       }
     } else {
       const result = await bookings.updateOne(
-        { _id: booking._id, bookingStatus: { $in: ['pending', 'confirmed'] } },
+        { _id: booking._id, bookingStatus: { $in: ['pending', 'confirmed', 'ongoing'] } },
         {
           $set: {
             bookingStatus: 'cancelled',
