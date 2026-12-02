@@ -95,6 +95,9 @@ const BOOKING_STATUSES = ['pending', 'confirmed', 'ongoing', 'completed', 'cance
 const PAYMENT_STATUSES = ['pending', 'paid', 'failed', 'refunded'];
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+// Platform service fee charged on top of the rental subtotal. The client shows
+// the same rate in its quote, but the server always recalculates the amount.
+const SERVICE_FEE_RATE = 0.06;
 
 /* ==========================================================================
  * 2. Database
@@ -1641,7 +1644,9 @@ app.post(
     }
 
     const { units, days, label } = calculateRentalUnits(startDate, endDate, item.rentalType);
-    const totalAmount = roundMoney(item.rentalPrice * units * quantity);
+    const subtotal = roundMoney(item.rentalPrice * units * quantity);
+    const serviceFee = roundMoney(subtotal * SERVICE_FEE_RATE);
+    const totalAmount = roundMoney(subtotal + serviceFee);
     const now = new Date();
 
     const document = {
@@ -1666,6 +1671,8 @@ app.post(
       contactNumber,
       deliveryAddress,
       notes,
+      subtotal,
+      serviceFee,
       totalAmount,
       paymentStatus: 'pending',
       bookingStatus: 'pending',
@@ -2003,6 +2010,21 @@ app.post(
     if (booking.bookingStatus === 'cancelled') throw new ApiError(409, 'This booking was cancelled.');
     if (!booking.totalAmount || booking.totalAmount <= 0) {
       throw new ApiError(400, 'This booking has an invalid amount.');
+    }
+
+    // Re-check stock at payment time in case other paid bookings consumed it.
+    const item = await equipment.findOne({ _id: toObjectId(booking.equipmentId) });
+    if (!item || item.status !== 'approved') {
+      throw new ApiError(409, 'This equipment is no longer available for booking.');
+    }
+    const reserved = await getReservedQuantity(
+      booking.equipmentId,
+      booking.startDate,
+      booking.endDate,
+      booking._id,
+    );
+    if (booking.quantity > Number(item.availableQuantity) - reserved) {
+      throw new ApiError(409, 'This equipment is no longer available for the selected dates.');
     }
 
     const now = new Date();
@@ -3245,6 +3267,8 @@ async function seedDemoData({ force = false } = {}) {
             entry.item.rentalType,
           );
           const createdAt = new Date(now.getTime() + (entry.startOffset - 1) * DAY_MS);
+          const subtotal = roundMoney(entry.item.rentalPrice * units * entry.quantity);
+          const serviceFee = roundMoney(subtotal * SERVICE_FEE_RATE);
           return {
             equipmentId: entry.item._id.toString(),
             equipmentName: entry.item.name,
@@ -3267,7 +3291,9 @@ async function seedDemoData({ force = false } = {}) {
             contactNumber: '+1 512 555 0142',
             deliveryAddress: '500 Congress Ave, Austin, TX 78701',
             notes: index === 2 ? 'Please deliver after 9am.' : '',
-            totalAmount: roundMoney(entry.item.rentalPrice * units * entry.quantity),
+            subtotal,
+            serviceFee,
+            totalAmount: roundMoney(subtotal + serviceFee),
             paymentStatus: entry.paymentStatus,
             bookingStatus: entry.status,
             transactionId: entry.paymentStatus === 'paid' ? `seed_txn_${index + 1}` : null,
