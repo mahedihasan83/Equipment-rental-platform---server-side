@@ -79,6 +79,12 @@ const ADMIN_NAME = process.env.ADMIN_NAME || 'Platform Admin';
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'Admin@123';
 const SEED_DEMO_DATA = process.env.SEED_DEMO_DATA === 'true';
 
+// Google OAuth (server-side sign-in flow behind GET /api/auth/google).
+const GOOGLE_CLIENT_ID = (process.env.GOOGLE_CLIENT_ID || '').trim();
+const GOOGLE_CLIENT_SECRET = (process.env.GOOGLE_CLIENT_SECRET || '').trim();
+// Optional override for the callback URL when the public host differs from the request host.
+const GOOGLE_REDIRECT_URI = (process.env.GOOGLE_REDIRECT_URI || '').trim();
+
 // Shared catalogue metadata used by validation and the public category endpoint.
 const EQUIPMENT_CATEGORIES = [
   'Construction Equipment',
@@ -573,6 +579,51 @@ app.post(
 );
 
 /**
+ * Find or create the Google-backed user for a verified profile.
+ * Shared by the POST id-token route and the GET redirect flow.
+ * Google sign-ups always default to the customer role.
+ */
+async function upsertGoogleUser(profile) {
+  const normalizedEmail = String(profile.email).trim().toLowerCase();
+  let user = await users.findOne({ email: normalizedEmail });
+
+  if (!user) {
+    const now = new Date();
+    const document = {
+      name: profile.name || normalizedEmail.split('@')[0],
+      email: normalizedEmail,
+      // Google accounts never use password login, but the field stays present.
+      password: null,
+      photoURL:
+        profile.photoURL ||
+        `${DEFAULT_AVATAR}${encodeURIComponent((profile.name || normalizedEmail).replace(/\s+/g, '+'))}`,
+      role: 'customer', // Google sign-ups are always customers by default.
+      phone: '',
+      address: '',
+      provider: 'google',
+      status: 'active',
+      createdAt: now,
+      updatedAt: now,
+    };
+    const result = await users.insertOne(document);
+    return { ...document, _id: result.insertedId };
+  }
+
+  if (user.status === 'blocked') throw new ApiError(403, 'This account has been blocked by an administrator.');
+  await users.updateOne(
+    { _id: user._id },
+    {
+      $set: {
+        lastLoginAt: new Date(),
+        ...(user.photoURL ? {} : { photoURL: profile.photoURL || user.photoURL }),
+        ...(user.provider ? {} : { provider: 'google' }),
+      },
+    },
+  );
+  return user;
+}
+
+/**
  * POST /api/auth/google
  * Accepts a Google ID token (preferred, verified against Google) or the profile
  * returned by the client-side social login bridge.
@@ -596,7 +647,7 @@ app.post(
         throw new ApiError(401, `Google sign-in could not be verified: ${error.message}`);
       }
 
-      if (process.env.GOOGLE_CLIENT_ID && payload.aud !== process.env.GOOGLE_CLIENT_ID) {
+      if (GOOGLE_CLIENT_ID && payload.aud !== GOOGLE_CLIENT_ID) {
         throw new ApiError(401, 'Google token audience does not match this application.');
       }
       if (String(payload.email_verified) !== 'true') {
@@ -616,44 +667,146 @@ app.post(
       };
     }
 
-    const normalizedEmail = String(profile.email).trim().toLowerCase();
-    let user = await users.findOne({ email: normalizedEmail });
-
-    if (!user) {
-      const now = new Date();
-      const document = {
-        name: profile.name || normalizedEmail.split('@')[0],
-        email: normalizedEmail,
-        // Google accounts never use password login, but the field stays present.
-        password: null,
-        photoURL:
-          profile.photoURL ||
-          `${DEFAULT_AVATAR}${encodeURIComponent((profile.name || normalizedEmail).replace(/\s+/g, '+'))}`,
-        role: 'customer', // Google sign-ups are always customers by default.
-        phone: '',
-        address: '',
-        provider: 'google',
-        status: 'active',
-        createdAt: now,
-        updatedAt: now,
-      };
-      const result = await users.insertOne(document);
-      user = { ...document, _id: result.insertedId };
-    } else {
-      if (user.status === 'blocked') throw new ApiError(403, 'This account has been blocked by an administrator.');
-      await users.updateOne(
-        { _id: user._id },
-        {
-          $set: {
-            lastLoginAt: new Date(),
-            ...(user.photoURL ? {} : { photoURL: profile.photoURL || user.photoURL }),
-            ...(user.provider ? {} : { provider: 'google' }),
-          },
-        },
-      );
-    }
+    const user = await upsertGoogleUser(profile);
 
     sendAuthResponse(res, user, `Welcome back, ${user.name}!`);
+  }),
+);
+
+/**
+ * Only trust client callback URLs whose origin is explicitly allowed.
+ * Keeps the OAuth flow from being abused as an open redirect.
+ */
+const resolveClientRedirect = (rawRedirect) => {
+  const fallback = `${CLIENT_URL}/auth/callback`;
+  if (!rawRedirect) return fallback;
+  try {
+    const url = new URL(String(rawRedirect));
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return fallback;
+    if (!ALLOWED_ORIGINS.includes(url.origin.replace(/\/$/, ''))) return fallback;
+    return url.toString();
+  } catch {
+    return fallback;
+  }
+};
+
+const googleRedirectUri = (req) =>
+  GOOGLE_REDIRECT_URI || `${req.protocol}://${req.get('host')}/api/auth/google/callback`;
+
+/**
+ * GET /api/auth/google?redirect=<client callback URL>
+ * Starts the server-side Google OAuth flow: validates the redirect target,
+ * then sends the browser to Google's consent screen with a signed state.
+ */
+app.get('/api/auth/google', authLimiter, (req, res) => {
+  const redirect = resolveClientRedirect(req.query.redirect);
+
+  if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET) {
+    return res.redirect(
+      `${redirect}?error=${encodeURIComponent(
+        'Google sign-in is not configured on the server. Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in the server environment.',
+      )}`,
+    );
+  }
+
+  const state = jwt.sign({ r: redirect }, JWT_SECRET, { expiresIn: '10m' });
+  const params = new URLSearchParams({
+    client_id: GOOGLE_CLIENT_ID,
+    redirect_uri: googleRedirectUri(req),
+    response_type: 'code',
+    scope: 'openid email profile',
+    state,
+    prompt: 'select_account',
+  });
+  return res.redirect(`https://accounts.google.com/o/oauth2/v2/auth?${params}`);
+});
+
+/**
+ * GET /api/auth/google/callback
+ * Google returns here with ?code=...&state=.... We exchange the code for
+ * tokens, look up (or create) the user, sign our own JWT and hand it to the
+ * client's /auth/callback page as ?token=... (or ?error=... on failure).
+ */
+app.get(
+  '/api/auth/google/callback',
+  authLimiter,
+  asyncHandler(async (req, res) => {
+    let redirect = resolveClientRedirect(null);
+    try {
+      const state = String(req.query.state || '');
+      if (state) {
+        const decoded = jwt.verify(state, JWT_SECRET);
+        if (decoded?.r) redirect = resolveClientRedirect(decoded.r);
+      }
+    } catch {
+      // Tampered or expired state falls back to the default client callback.
+    }
+
+    const fail = (message) =>
+      res.redirect(`${redirect}?error=${encodeURIComponent(String(message))}`);
+
+    try {
+      if (req.query.error) {
+        return fail(
+          req.query.error_description || req.query.error || 'Google sign-in was cancelled.',
+        );
+      }
+
+      const code = req.query.code;
+      if (!code) return fail('Google did not return an authorization code.');
+
+      const tokenResponse = await fetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          code: String(code),
+          client_id: GOOGLE_CLIENT_ID,
+          client_secret: GOOGLE_CLIENT_SECRET,
+          redirect_uri: googleRedirectUri(req),
+          grant_type: 'authorization_code',
+        }),
+      });
+      const tokens = await tokenResponse.json();
+      if (!tokenResponse.ok) {
+        throw new ApiError(
+          502,
+          tokens.error_description || tokens.error || 'Google token exchange failed.',
+        );
+      }
+
+      // Read the profile from Google (userinfo first, id_token as fallback).
+      let profile = null;
+      if (tokens.access_token) {
+        const profileResponse = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
+          headers: { Authorization: `Bearer ${tokens.access_token}` },
+        });
+        const payload = await profileResponse.json();
+        if (profileResponse.ok && payload?.email) profile = payload;
+      }
+      if (!profile && tokens.id_token) {
+        const verifyResponse = await fetch(
+          `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(tokens.id_token)}`,
+        );
+        const payload = await verifyResponse.json();
+        if (verifyResponse.ok && payload?.email) profile = payload;
+      }
+      if (!profile) throw new ApiError(502, 'Could not read your Google profile.');
+      if (String(profile.email_verified) !== 'true') {
+        throw new ApiError(401, 'Google account email is not verified.');
+      }
+
+      const user = await upsertGoogleUser({
+        email: profile.email,
+        name: profile.name || String(profile.email).split('@')[0],
+        photoURL: profile.picture,
+      });
+
+      return res.redirect(`${redirect}?token=${encodeURIComponent(signToken(user))}`);
+    } catch (error) {
+      const message =
+        error instanceof ApiError ? error.message : 'Google sign-in failed. Please try again.';
+      return fail(message);
+    }
   }),
 );
 
