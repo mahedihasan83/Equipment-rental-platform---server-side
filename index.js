@@ -1,14 +1,4 @@
-/**
- * ============================================================================
- *  Equipment Rental Platform - REST API
- * ============================================================================
- *  A single-file Express server that powers the Equipment Rental Platform.
- *
- *  Stack   : Node.js + Express 5 + MongoDB (official driver) + JWT + Stripe
- *  Roles   : customer (renter) | owner | admin
- *  Author  : Equipment Rental Platform
- * ============================================================================
- */
+
 
 import 'dotenv/config';
 import express from 'express';
@@ -22,10 +12,6 @@ import Stripe from 'stripe';
 import cron from 'node-cron';
 import nodemailer from 'nodemailer';
 import { MongoClient, ObjectId } from 'mongodb';
-
-/* ==========================================================================
- * 1. Configuration (all secrets are read from environment variables)
- * ========================================================================== */
 
 const NODE_ENV = process.env.NODE_ENV || 'development';
 const PORT = Number(process.env.PORT) || 5000;
@@ -46,7 +32,6 @@ const MONGODB_URI =
     process.env.DB_PASSWORD || '',
   )}@${process.env.DB_CLUSTER || 'cluster0.wczjfqe.mongodb.net'}/?retryWrites=true&w=majority`;
 
-// Some local/CI resolvers refuse SRV queries. Allow an explicit DNS override.
 if ((process.env.DNS_SERVERS || '').trim()) {
   const servers = process.env.DNS_SERVERS.split(',')
     .map((server) => server.trim())
@@ -79,13 +64,11 @@ const ADMIN_NAME = process.env.ADMIN_NAME || 'Platform Admin';
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'Admin@123';
 const SEED_DEMO_DATA = process.env.SEED_DEMO_DATA === 'true';
 
-// Google OAuth (server-side sign-in flow behind GET /api/auth/google).
 const GOOGLE_CLIENT_ID = (process.env.GOOGLE_CLIENT_ID || '').trim();
 const GOOGLE_CLIENT_SECRET = (process.env.GOOGLE_CLIENT_SECRET || '').trim();
-// Optional override for the callback URL when the public host differs from the request host.
+
 const GOOGLE_REDIRECT_URI = (process.env.GOOGLE_REDIRECT_URI || '').trim();
 
-// Shared catalogue metadata used by validation and the public category endpoint.
 const EQUIPMENT_CATEGORIES = [
   'Construction Equipment',
   'Photography Equipment',
@@ -101,13 +84,9 @@ const BOOKING_STATUSES = ['pending', 'confirmed', 'ongoing', 'completed', 'cance
 const PAYMENT_STATUSES = ['pending', 'paid', 'failed', 'refunded'];
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-// Platform service fee charged on top of the rental subtotal. The client shows
-// the same rate in its quote, but the server always recalculates the amount.
+
 const SERVICE_FEE_RATE = 0.06;
 
-/* ==========================================================================
- * 2. Database
- * ========================================================================== */
 
 const mongoClient = new MongoClient(MONGODB_URI, {
   serverSelectionTimeoutMS: 20000,
@@ -163,9 +142,6 @@ async function ensureIndexes() {
   ]);
 }
 
-/* ==========================================================================
- * 3. Shared helpers
- * ========================================================================== */
 
 class ApiError extends Error {
   constructor(status, message, details = null) {
@@ -185,7 +161,7 @@ const escapeRegex = (value = '') => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
 const isValidEmail = (email = '') => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(String(email).trim());
 
-// Assignment rule: at least one uppercase, one lowercase and 6+ characters.
+
 const PASSWORD_REGEX = /^(?=.*[a-z])(?=.*[A-Z]).{6,}$/;
 
 const toObjectId = (value) => {
@@ -254,7 +230,7 @@ const startOfDay = (date) => {
 
 const roundMoney = (value) => Math.round((Number(value) + Number.EPSILON) * 100) / 100;
 
-/** Rental duration units: daily = days, weekly = 7-day blocks, monthly = 30-day blocks. */
+
 const calculateRentalUnits = (startDate, endDate, rentalType) => {
   const rawDays = Math.ceil((endDate.getTime() - startDate.getTime()) / DAY_MS);
   const days = Math.max(rawDays, 1);
@@ -263,11 +239,7 @@ const calculateRentalUnits = (startDate, endDate, rentalType) => {
   return { units: days, days, label: 'day(s)' };
 };
 
-/**
- * Number of units already reserved for an equipment item during a date range.
- * Only paid / confirmed bookings block stock, so abandoned checkouts do not
- * lock inventory forever.
- */
+
 async function getReservedQuantity(equipmentId, startDate, endDate, excludeBookingId = null) {
   const filter = {
     equipmentId: equipmentId.toString(),
@@ -288,7 +260,7 @@ async function getReservedQuantity(equipmentId, startDate, endDate, excludeBooki
   return result?.quantity || 0;
 }
 
-/** Build the last N months as { key: '2026-01', label: 'Jan', year } entries. */
+
 function buildMonthBuckets(months = 12) {
   const buckets = [];
   const now = new Date();
@@ -315,9 +287,6 @@ function mergeMonthlySeries(buckets, rawRows, keys = ['bookings']) {
   });
 }
 
-/* ==========================================================================
- * 4. Email notifications (optional - silently skipped without SMTP config)
- * ========================================================================== */
 
 let mailTransport = null;
 if (process.env.SMTP_HOST && process.env.SMTP_USER) {
@@ -345,9 +314,7 @@ async function sendEmail({ to, subject, html }) {
   }
 }
 
-/* ==========================================================================
- * 5. Express app + global middleware
- * ========================================================================== */
+
 
 const app = express();
 app.set('trust proxy', 1);
@@ -362,7 +329,7 @@ app.use(
 app.use(
   cors({
     origin(origin, callback) {
-      // Allow server-to-server calls (curl, Stripe, Render health checks).
+
       if (!origin) return callback(null, true);
 
       const cleanOrigin = origin.replace(/\/$/, '');
@@ -385,14 +352,14 @@ app.use(
 
 app.use(express.json({
   limit: '2mb',
-  // Keep the raw buffer so the Stripe webhook signature can be verified.
+
   verify: (req, res, buffer) => {
     req.rawBody = buffer;
   },
 }));
 app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 
-// Basic protection against credential brute-forcing.
+
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   limit: 100,
@@ -401,9 +368,7 @@ const authLimiter = rateLimit({
   message: { success: false, message: 'Too many authentication attempts. Please try again later.' },
 });
 
-/* ==========================================================================
- * 6. Authentication & role-based authorization
- * ========================================================================== */
+
 
 const verifyToken = asyncHandler(async (req, res, next) => {
   const header = req.headers.authorization || '';
@@ -429,18 +394,13 @@ const verifyToken = asyncHandler(async (req, res, next) => {
   if (!user) throw new ApiError(401, 'This account no longer exists.');
   if (user.status === 'blocked') throw new ApiError(403, 'This account has been blocked by an administrator.');
 
-  // Always resolve the role from the database so role changes take effect immediately.
   req.user = sanitizeUser(user);
   req.dbUser = user;
   req.token = token;
   next();
 });
 
-/**
- * Optional authentication: attaches req.user when a valid token is present but
- * never rejects the request. Used for pages that are public but render extra
- * information for signed-in owners/admins.
- */
+
 const optionalAuth = asyncHandler(async (req, res, next) => {
   const header = req.headers.authorization || '';
   const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
@@ -454,7 +414,7 @@ const optionalAuth = asyncHandler(async (req, res, next) => {
       req.dbUser = user;
     }
   } catch (error) {
-    // Ignore invalid tokens on optional routes.
+
   }
   return next();
 });
@@ -471,7 +431,7 @@ const requireRole = (...allowedRoles) => (req, res, next) => {
   return next();
 };
 
-// Challenge 2: custom role middlewares.
+
 const verifyRenter = requireRole('customer');
 const verifyCustomer = verifyRenter;
 const verifyOwner = requireRole('owner');
@@ -504,10 +464,7 @@ const validateRegistration = ({ name, email, password }) => {
   return errors;
 };
 
-/**
- * POST /api/auth/register
- * Email + password registration. Public users always start as a customer.
- */
+
 app.post(
   '/api/auth/register',
   authLimiter,
@@ -517,8 +474,7 @@ app.post(
     const errors = validateRegistration({ name, email, password });
     if (errors.length) throw new ApiError(400, errors[0], errors);
 
-    // Owners may self-register so they can list equipment; admin is never
-    // granted through public sign-up.
+
     const requestedRole = req.body?.role === 'owner' ? 'owner' : 'customer';
 
     const normalizedEmail = String(email).trim().toLowerCase();
@@ -553,9 +509,7 @@ app.post(
   }),
 );
 
-/**
- * POST /api/auth/login
- */
+
 app.post(
   '/api/auth/login',
   authLimiter,
@@ -578,11 +532,7 @@ app.post(
   }),
 );
 
-/**
- * Find or create the Google-backed user for a verified profile.
- * Shared by the POST id-token route and the GET redirect flow.
- * Google sign-ups always default to the customer role.
- */
+
 async function upsertGoogleUser(profile) {
   const normalizedEmail = String(profile.email).trim().toLowerCase();
   let user = await users.findOne({ email: normalizedEmail });
@@ -592,13 +542,12 @@ async function upsertGoogleUser(profile) {
     const document = {
       name: profile.name || normalizedEmail.split('@')[0],
       email: normalizedEmail,
-      // Google accounts never use password login, but the field stays present.
+  
       password: null,
       photoURL:
         profile.photoURL ||
         `${DEFAULT_AVATAR}${encodeURIComponent((profile.name || normalizedEmail).replace(/\s+/g, '+'))}`,
-      role: 'customer', // Google sign-ups are always customers by default.
-      phone: '',
+      role: 'customer', 
       address: '',
       provider: 'google',
       status: 'active',
@@ -623,11 +572,7 @@ async function upsertGoogleUser(profile) {
   return user;
 }
 
-/**
- * POST /api/auth/google
- * Accepts a Google ID token (preferred, verified against Google) or the profile
- * returned by the client-side social login bridge.
- */
+
 app.post(
   '/api/auth/google',
   authLimiter,
@@ -673,10 +618,7 @@ app.post(
   }),
 );
 
-/**
- * Only trust client callback URLs whose origin is explicitly allowed.
- * Keeps the OAuth flow from being abused as an open redirect.
- */
+
 const resolveClientRedirect = (rawRedirect) => {
   const fallback = `${CLIENT_URL}/auth/callback`;
   if (!rawRedirect) return fallback;
@@ -693,11 +635,7 @@ const resolveClientRedirect = (rawRedirect) => {
 const googleRedirectUri = (req) =>
   GOOGLE_REDIRECT_URI || `${req.protocol}://${req.get('host')}/api/auth/google/callback`;
 
-/**
- * GET /api/auth/google?redirect=<client callback URL>
- * Starts the server-side Google OAuth flow: validates the redirect target,
- * then sends the browser to Google's consent screen with a signed state.
- */
+
 app.get('/api/auth/google', authLimiter, (req, res) => {
   const redirect = resolveClientRedirect(req.query.redirect);
 
@@ -721,12 +659,6 @@ app.get('/api/auth/google', authLimiter, (req, res) => {
   return res.redirect(`https://accounts.google.com/o/oauth2/v2/auth?${params}`);
 });
 
-/**
- * GET /api/auth/google/callback
- * Google returns here with ?code=...&state=.... We exchange the code for
- * tokens, look up (or create) the user, sign our own JWT and hand it to the
- * client's /auth/callback page as ?token=... (or ?error=... on failure).
- */
 app.get(
   '/api/auth/google/callback',
   authLimiter,
@@ -739,7 +671,7 @@ app.get(
         if (decoded?.r) redirect = resolveClientRedirect(decoded.r);
       }
     } catch {
-      // Tampered or expired state falls back to the default client callback.
+     
     }
 
     const fail = (message) =>
@@ -774,7 +706,7 @@ app.get(
         );
       }
 
-      // Read the profile from Google (userinfo first, id_token as fallback).
+   
       let profile = null;
       if (tokens.access_token) {
         const profileResponse = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
@@ -810,9 +742,8 @@ app.get(
   }),
 );
 
-/**
- * GET /api/auth/me - used by the client to rehydrate the session on reload.
- */
+
+ 
 app.get(
   '/api/auth/me',
   verifyToken,
@@ -821,13 +752,7 @@ app.get(
   }),
 );
 
-/* ==========================================================================
- * 7. Profile & user management
- * ========================================================================== */
 
-/**
- * GET /api/users/profile - every authenticated role can read their own profile.
- */
 app.get(
   '/api/users/profile',
   verifyToken,
@@ -846,9 +771,6 @@ app.get(
   }),
 );
 
-/**
- * PATCH /api/users/profile - update name, photo, phone, address and optionally password.
- */
 app.patch(
   '/api/users/profile',
   verifyToken,
@@ -895,9 +817,7 @@ app.patch(
   }),
 );
 
-/**
- * GET /api/users - admin only, supports search, role filter and pagination.
- */
+
 app.get(
   '/api/users',
   verifyToken,
@@ -944,9 +864,7 @@ app.get(
   }),
 );
 
-/**
- * PATCH /api/users/:id/role - admin only. Role changes are effective immediately.
- */
+
 app.patch(
   '/api/users/:id/role',
   verifyToken,
@@ -974,9 +892,7 @@ app.patch(
   }),
 );
 
-/**
- * PATCH /api/users/:id/status - block or reactivate an account.
- */
+
 app.patch(
   '/api/users/:id/status',
   verifyToken,
@@ -1004,9 +920,7 @@ app.patch(
   }),
 );
 
-/**
- * DELETE /api/users/:id - admin only.
- */
+
 app.delete(
   '/api/users/:id',
   verifyToken,
@@ -1028,9 +942,7 @@ app.delete(
   }),
 );
 
-/* ==========================================================================
- * 8. Equipment browsing (public)
- * ========================================================================== */
+
 
 const EQUIPMENT_SORT_OPTIONS = {
   price_asc: { rentalPrice: 1 },
@@ -1064,11 +976,7 @@ const presentEquipment = (document) => {
   };
 };
 
-/**
- * Challenge 1: every filter below is applied by MongoDB, not by the browser.
- * Supports search (name, location, category, brand, description), category,
- * rental type, price range, availability, owner and sorting.
- */
+
 function buildEquipmentFilter(query) {
   const filter = { status: 'approved' };
   const search = String(query.search || query.q || '').trim();
@@ -1120,10 +1028,7 @@ function buildEquipmentFilter(query) {
   return filter;
 }
 
-/**
- * GET /api/equipment
- * Public catalogue with search, filters, sorting and pagination.
- */
+
 app.get(
   '/api/equipment',
   asyncHandler(async (req, res) => {
@@ -1164,9 +1069,7 @@ app.get(
   }),
 );
 
-/**
- * GET /api/equipment/featured - six approved items for the home page.
- */
+
 app.get(
   '/api/equipment/featured',
   asyncHandler(async (req, res) => {
@@ -1183,9 +1086,7 @@ app.get(
   }),
 );
 
-/**
- * GET /api/equipment/categories - category cards with live counts from MongoDB.
- */
+
 app.get(
   ['/api/equipment/categories', '/api/categories'],
   asyncHandler(async (req, res) => {
@@ -1213,10 +1114,7 @@ app.get(
   }),
 );
 
-/**
- * GET /api/equipment/:id - equipment details with related items.
- * Pending/rejected items are only visible to their owner or an admin.
- */
+
 app.get(
   '/api/equipment/:id',
   optionalAuth,
@@ -1253,9 +1151,7 @@ app.get(
   }),
 );
 
-/* ==========================================================================
- * 9. Equipment management (owner / admin)
- * ========================================================================== */
+
 
 const verifyOwnerOrAdmin = requireRole('owner', 'admin');
 
@@ -1264,7 +1160,6 @@ function parseEquipmentPayload(body = {}, { partial = false } = {}) {
   const data = {};
   const provided = (key) => body[key] !== undefined && body[key] !== null;
 
-  // --- text fields -----------------------------------------------------
   const textRules = [
     ['name', { min: 3, max: 120, required: true }],
     ['description', { min: 20, max: 4000, required: true }],
@@ -1287,7 +1182,6 @@ function parseEquipmentPayload(body = {}, { partial = false } = {}) {
     data[key] = value;
   });
 
-  // --- category --------------------------------------------------------
   if (provided('category')) {
     const category = String(body.category).trim();
     if (!EQUIPMENT_CATEGORIES.includes(category)) {
@@ -1299,7 +1193,7 @@ function parseEquipmentPayload(body = {}, { partial = false } = {}) {
     errors.push('category is required.');
   }
 
-  // --- rental type -----------------------------------------------------
+
   if (provided('rentalType')) {
     const rentalType = String(body.rentalType).trim().toLowerCase();
     if (!RENTAL_TYPES.includes(rentalType)) {
@@ -1311,7 +1205,6 @@ function parseEquipmentPayload(body = {}, { partial = false } = {}) {
     errors.push('rentalType is required.');
   }
 
-  // --- numbers ---------------------------------------------------------
   if (provided('rentalPrice')) {
     const rentalPrice = Number(body.rentalPrice);
     if (!Number.isFinite(rentalPrice) || rentalPrice <= 0) errors.push('Rental price must be a positive number.');
@@ -1332,7 +1225,7 @@ function parseEquipmentPayload(body = {}, { partial = false } = {}) {
     errors.push('availableQuantity is required.');
   }
 
-  // --- image -----------------------------------------------------------
+  
   if (provided('image')) {
     const image = String(body.image).trim();
     if (!/^https?:\/\/.+/i.test(image)) errors.push('Equipment image must be a valid http(s) URL.');
@@ -1356,9 +1249,7 @@ function parseEquipmentPayload(body = {}, { partial = false } = {}) {
   return data;
 }
 
-/**
- * POST /api/equipment - owners list new equipment (pending admin approval).
- */
+
 app.post(
   '/api/equipment',
   verifyToken,
@@ -1389,9 +1280,7 @@ app.post(
   }),
 );
 
-/**
- * GET /api/equipment/owner/my - owner's own inventory with status stats.
- */
+
 app.get(
   '/api/equipment/owner/my',
   verifyToken,
@@ -1435,9 +1324,7 @@ app.get(
   }),
 );
 
-/**
- * PATCH /api/equipment/:id - owner (own item) or admin.
- */
+
 app.patch(
   '/api/equipment/:id',
   verifyToken,
@@ -1467,10 +1354,7 @@ app.patch(
   }),
 );
 
-/**
- * DELETE /api/equipment/:id - owner (own item) or admin.
- * Items with live paid rentals cannot be deleted.
- */
+
 app.delete(
   '/api/equipment/:id',
   verifyToken,
@@ -1504,9 +1388,7 @@ app.delete(
   }),
 );
 
-/**
- * PATCH /api/equipment/:id/status - admin approval workflow (pending/approved/rejected).
- */
+
 app.patch(
   '/api/equipment/:id/status',
   verifyToken,
@@ -1538,9 +1420,7 @@ app.patch(
   }),
 );
 
-/**
- * GET /api/equipment/admin/all - admin view of every equipment item.
- */
+
 app.get(
   '/api/equipment/admin/all',
   verifyToken,
@@ -1585,13 +1465,7 @@ app.get(
   }),
 );
 
-/* ==========================================================================
- * 10. Favorites (customer)
- * ========================================================================== */
 
-/**
- * GET /api/favorites - customer's saved equipment with full equipment details.
- */
 app.get(
   '/api/favorites',
   verifyToken,
@@ -1615,9 +1489,7 @@ app.get(
   }),
 );
 
-/**
- * POST /api/favorites - add an approved equipment item to favorites.
- */
+
 app.post(
   '/api/favorites',
   verifyToken,
@@ -1653,9 +1525,7 @@ app.post(
   }),
 );
 
-/**
- * DELETE /api/favorites/:equipmentId - remove an item from favorites.
- */
+
 app.delete(
   '/api/favorites/:equipmentId',
   verifyToken,
@@ -1674,9 +1544,7 @@ app.delete(
   }),
 );
 
-/**
- * GET /api/favorites/check/:equipmentId - quick lookup for the details page.
- */
+
 app.get(
   '/api/favorites/check/:equipmentId',
   verifyToken,
@@ -1694,9 +1562,7 @@ app.get(
   }),
 );
 
-/* ==========================================================================
- * 11. Bookings / rentals
- * ========================================================================== */
+
 
 const presentBooking = (document) => {
   if (!document) return null;
@@ -1749,11 +1615,7 @@ async function notifyBookingCompleted(booking) {
   ]);
 }
 
-/**
- * POST /api/bookings - customer creates a rental request (payment pending).
- * The server recalculates the amount and re-checks availability: client totals
- * are never trusted.
- */
+
 app.post(
   '/api/bookings',
   verifyToken,
@@ -1857,9 +1719,7 @@ app.post(
   }),
 );
 
-/**
- * GET /api/bookings/my - customer's own rentals.
- */
+
 app.get(
   '/api/bookings/my',
   verifyToken,
@@ -1889,9 +1749,7 @@ app.get(
   }),
 );
 
-/**
- * GET /api/bookings/owner - rentals placed against the owner's equipment.
- */
+
 app.get(
   '/api/bookings/owner',
   verifyToken,
@@ -1930,9 +1788,7 @@ app.get(
   }),
 );
 
-/**
- * GET /api/bookings - admin view of all rentals.
- */
+
 app.get(
   '/api/bookings',
   verifyToken,
@@ -1973,9 +1829,6 @@ app.get(
   }),
 );
 
-/**
- * GET /api/bookings/:id - a participant (customer/owner) or an admin.
- */
 app.get(
   '/api/bookings/:id',
   verifyToken,
@@ -1996,9 +1849,7 @@ app.get(
   }),
 );
 
-/**
- * PATCH /api/bookings/:id/status - owner or admin updates the booking status.
- */
+
 app.patch(
   '/api/bookings/:id/status',
   verifyToken,
@@ -2046,9 +1897,7 @@ app.patch(
   }),
 );
 
-/* ==========================================================================
- * 12. Payments (Stripe Checkout)
- * ========================================================================== */
+
 
 async function getPaymentStats(filter = {}) {
   const rows = await payments
@@ -2097,10 +1946,7 @@ async function notifyBookingPaid(booking) {
   ]);
 }
 
-/**
- * Marks a booking as paid and records the transaction in the payments
- * collection. Safe to call more than once (verify endpoint + webhook).
- */
+
 async function finalizeBookingPayment({ booking, sessionId, transactionId, amount, currency, provider }) {
   const now = new Date();
 
@@ -2151,12 +1997,7 @@ async function finalizeBookingPayment({ booking, sessionId, transactionId, amoun
   return { booking: updatedBooking, payment, alreadyProcessed };
 }
 
-/**
- * POST /api/payments/create-checkout-session
- * Creates a Stripe Checkout session for a pending booking. When Stripe keys
- * are not configured the endpoint returns a clearly-labelled demo checkout URL
- * so the platform remains testable end-to-end.
- */
+
 app.post(
   '/api/payments/create-checkout-session',
   verifyToken,
@@ -2176,7 +2017,7 @@ app.post(
       throw new ApiError(400, 'This booking has an invalid amount.');
     }
 
-    // Re-check stock at payment time in case other paid bookings consumed it.
+   
     const item = await equipment.findOne({ _id: toObjectId(booking.equipmentId) });
     if (!item || item.status !== 'approved') {
       throw new ApiError(409, 'This equipment is no longer available for booking.');
@@ -2281,10 +2122,7 @@ app.post(
   }),
 );
 
-/**
- * GET /api/payments/verify?session_id=...
- * Called by the client success page after Stripe redirects back.
- */
+
 app.get(
   '/api/payments/verify',
   verifyToken,
@@ -2381,9 +2219,7 @@ app.get(
   }),
 );
 
-/**
- * POST /api/payments/webhook - Stripe webhook (signature verified with raw body).
- */
+
 app.post(
   '/api/payments/webhook',
   asyncHandler(async (req, res) => {
@@ -2445,9 +2281,7 @@ app.post(
   }),
 );
 
-/**
- * GET /api/payments/my - customer payment history.
- */
+
 app.get(
   '/api/payments/my',
   verifyToken,
@@ -2474,9 +2308,7 @@ app.get(
   }),
 );
 
-/**
- * GET /api/payments/owner - payments received for the owner's equipment.
- */
+
 app.get(
   '/api/payments/owner',
   verifyToken,
@@ -2503,9 +2335,7 @@ app.get(
   }),
 );
 
-/**
- * GET /api/payments - admin view of every transaction.
- */
+
 app.get(
   '/api/payments',
   verifyToken,
@@ -2545,9 +2375,6 @@ app.get(
   }),
 );
 
-/* ==========================================================================
- * 13. Dashboard analytics (admin + owner)
- * ========================================================================== */
 
 function buildMonthlyMap() {
   const map = new Map();
@@ -2557,9 +2384,7 @@ function buildMonthlyMap() {
   return map;
 }
 
-/**
- * GET /api/analytics/admin - platform-wide metrics for the admin dashboard.
- */
+
 app.get(
   '/api/analytics/admin',
   verifyToken,
@@ -2704,9 +2529,7 @@ app.get(
   }),
 );
 
-/**
- * GET /api/analytics/owner - performance metrics for the signed-in owner.
- */
+
 app.get(
   '/api/analytics/owner',
   verifyToken,
@@ -2833,9 +2656,7 @@ app.get(
   }),
 );
 
-/* ==========================================================================
- * 14. Reviews
- * ========================================================================== */
+
 
 const presentReview = (document) => {
   if (!document) return null;
@@ -2843,9 +2664,6 @@ const presentReview = (document) => {
   return review;
 };
 
-/**
- * GET /api/reviews - public customer testimonials for the home page.
- */
 app.get(
   '/api/reviews',
   asyncHandler(async (req, res) => {
@@ -2864,9 +2682,7 @@ app.get(
   }),
 );
 
-/**
- * POST /api/reviews - only customers with a completed rental may review.
- */
+
 app.post(
   '/api/reviews',
   verifyToken,
@@ -2909,9 +2725,7 @@ app.post(
   }),
 );
 
-/**
- * DELETE /api/reviews/:id - admin moderation.
- */
+
 app.delete(
   '/api/reviews/:id',
   verifyToken,
@@ -2927,9 +2741,7 @@ app.delete(
   }),
 );
 
-/* ==========================================================================
- * 15. Health / root routes
- * ========================================================================== */
+
 
 app.get('/', (req, res) => {
   res.json({
@@ -2954,15 +2766,7 @@ app.get(
   }),
 );
 
-/* ==========================================================================
- * Scheduled rental completion
- * ========================================================================== */
 
-/**
- * Cron task: rentals whose end date has passed are closed automatically.
- * - Paid bookings become "completed" (and increment the equipment rental count).
- * - Unpaid bookings are cancelled so stale requests do not linger.
- */
 async function completeExpiredBookings() {
   if (!bookings) return { completed: 0, cancelled: 0 };
 
@@ -3039,9 +2843,7 @@ function startCronJobs() {
   console.log(`[cron] Rental completion job scheduled ("${expression}", ${timezone})`);
 }
 
-/* ==========================================================================
- * Demo data seeding
- * ========================================================================== */
+
 
 const DEMO_OWNER = {
   email: 'owner@equipmentrental.com',
@@ -3510,9 +3312,7 @@ async function seedDemoData({ force = false } = {}) {
   }
 }
 
-/* ==========================================================================
- * 16. 404 + global error handling
- * ========================================================================== */
+
 
 app.use((req, res) => {
   res.status(404).json({
@@ -3521,7 +3321,7 @@ app.use((req, res) => {
   });
 });
 
-// eslint-disable-next-line no-unused-vars
+
 app.use((error, req, res, next) => {
   if (error?.code === 11000) {
     return res.status(409).json({
@@ -3541,9 +3341,7 @@ app.use((error, req, res, next) => {
   });
 });
 
-/* ==========================================================================
- * 17. Bootstrap
- * ========================================================================== */
+
 
 async function startServer() {
   await connectDatabase();
@@ -3567,10 +3365,7 @@ async function startServer() {
   });
 }
 
-/**
- * Creates (or refreshes) the environment-defined administrator account so the
- * submitted admin credentials always work, even after a database reset.
- */
+
 async function ensureAdminUser() {
   try {
     const now = new Date();
