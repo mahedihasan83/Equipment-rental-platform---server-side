@@ -16,6 +16,10 @@ import { MongoClient, ObjectId } from 'mongodb';
 const NODE_ENV = process.env.NODE_ENV || 'development';
 const PORT = Number(process.env.PORT) || 5000;
 const DB_NAME = process.env.DB_NAME || 'equipment_rental_platform';
+// Vercel sets VERCEL=1 on every serverless deployment. In that mode this file
+// is imported as a function handler: app.listen() must never run and the app
+// is exposed through the default export instead.
+const IS_VERCEL = Boolean(process.env.VERCEL);
 const JWT_SECRET = process.env.JWT_SECRET || process.env.BETTER_AUTH_SECRET;
 const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '7d';
 const STRIPE_CURRENCY = (process.env.STRIPE_CURRENCY || 'usd').toLowerCase();
@@ -3364,6 +3368,16 @@ async function startServer() {
 
   if (SEED_DEMO_DATA) await seedDemoData();
   await completeExpiredBookings();
+
+  // Vercel serverless mode: the runtime invokes the exported app directly, so
+  // there is no port to listen on and node-cron cannot run (instances freeze
+  // between invocations). The cold-start sweep above still closes expired
+  // rentals every time a fresh function instance boots.
+  if (IS_VERCEL) {
+    console.log('[server] Vercel serverless mode ready (app exported, no listen/cron)');
+    return;
+  }
+
   startCronJobs();
 
   app.listen(PORT, () => {
@@ -3415,7 +3429,16 @@ process.on('SIGTERM', async () => {
   process.exit(0);
 });
 
-startServer().catch((error) => {
+const bootstrap = startServer().catch((error) => {
   console.error('[startup] Failed to start server:', error);
+  if (IS_VERCEL) throw error; // surface the real error in the Vercel logs
   process.exit(1);
 });
+
+// Vercel's @vercel/express runtime imports the default export and only then
+// invokes it, so awaiting the bootstrap here guarantees MongoDB is connected
+// (and the admin/demo data is seeded) before the first request is handled.
+if (IS_VERCEL) await bootstrap;
+
+// Entry point for the Vercel serverless function.
+export default app;
