@@ -16,13 +16,15 @@ import { MongoClient, ObjectId } from 'mongodb';
 const NODE_ENV = process.env.NODE_ENV || 'development';
 const PORT = Number(process.env.PORT) || 5000;
 const DB_NAME = process.env.DB_NAME || 'equipment_rental_platform';
-const JWT_SECRET = process.env.JWT_SECRET;
+const JWT_SECRET = process.env.JWT_SECRET || process.env.BETTER_AUTH_SECRET;
 const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '7d';
 const STRIPE_CURRENCY = (process.env.STRIPE_CURRENCY || 'usd').toLowerCase();
 const DEFAULT_AVATAR = 'https://ui-avatars.com/api/?background=0f172a&color=fff&name=';
 
 if (!JWT_SECRET) {
-  throw new Error('JWT_SECRET is missing. Add it to your environment variables.');
+  throw new Error(
+    'JWT_SECRET is missing. Add JWT_SECRET (or BETTER_AUTH_SECRET) to your environment variables.',
+  );
 }
 
 const MONGODB_URI =
@@ -45,13 +47,19 @@ if ((process.env.DNS_SERVERS || '').trim()) {
   }
 }
 
-const ALLOWED_ORIGINS = (process.env.CLIENT_URLS || process.env.CLIENT_URL || 'http://localhost:3000')
+const ALLOWED_ORIGINS = (
+  process.env.CLIENT_URLS ||
+  process.env.CLIENT_URL ||
+  process.env.BETTER_AUTH_URL ||
+  'http://localhost:3000'
+)
   .split(',')
   .map((origin) => origin.trim().replace(/\/$/, ''))
   .filter(Boolean);
 
 const CLIENT_URL = (
   process.env.CLIENT_URL ||
+  process.env.BETTER_AUTH_URL ||
   ALLOWED_ORIGINS[0] ||
   'http://localhost:3000'
 ).replace(/\/$/, '');
