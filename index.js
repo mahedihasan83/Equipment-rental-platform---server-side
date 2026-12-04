@@ -16,7 +16,7 @@ import { MongoClient, ObjectId } from 'mongodb';
 const NODE_ENV = process.env.NODE_ENV || 'development';
 const PORT = Number(process.env.PORT) || 5000;
 const DB_NAME = process.env.DB_NAME || 'equipment_rental_platform';
-// Vercel sets VERCEL=1 on every serverless deployment. In that mode this file
+// Vercel sets VERCEL=1 on every serverless deployment. In that mode this file.
 // is imported as a function handler: app.listen() must never run and the app
 // is exposed through the default export instead.
 const IS_VERCEL = Boolean(process.env.VERCEL);
